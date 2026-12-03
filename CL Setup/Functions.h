@@ -109,6 +109,11 @@ namespace Checks {
     void checkCPUVirtualization();
     void checkSpoofer();
     void checkActivation();
+    void prefetchSlowChecks();
+    void enableBrowserLocalNetworkAccess();
+    void checkXboxStoreHealth();
+    void checkCrashHistory();
+    void checkSiteCertificate();
 }
 namespace Helper {
     extern bool restartRequired;

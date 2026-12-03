@@ -20,7 +20,7 @@ namespace Helper {
     std::unordered_set<std::string> g_printedLines;
     std::string g_repoUrl = "Julien-winter/CL-Setup";
     std::string g_appName = "CL-Setup";
-    std::string g_appVersion = "1.2.4";
+    std::string g_appVersion = "1.2.5";
     int g_exitCode = 0;
 }
 
@@ -957,8 +957,8 @@ void Helper::showHelp()
     std::cout << "  --quiet             Only show errors and warnings\n";
     std::cout << "  --apply             Apply needed changes without prompting\n";
     std::cout << "  --export FILE       Export results as JSON to FILE\n";
-    std::cout << "  --skip N[,M,...]    Skip specific checks by number (1-28)\n";
-    std::cout << "  --only N[,M,...]    Run only specific checks by number (1-28)\n\n";
+    std::cout << "  --skip N[,M,...]    Skip specific checks by number (1-32)\n";
+    std::cout << "  --only N[,M,...]    Run only specific checks by number (1-32)\n\n";
     std::cout << "Check Numbers:\n";
     std::cout << "  1=WindowsDefender 2=3rdPartyAV 3=SecureBoot 4=RiotVanguard\n";
     std::cout << "  5=VCRedist 6=Chrome 7=ChromeProtection 8=TimeSync 9=Winver\n";
@@ -966,22 +966,23 @@ void Helper::showHelp()
     std::cout << "  14=GameBar 15=TPM 16=CoreIsolation 17=DMAProtection 18=ModifiedOS\n";
     std::cout << "  19=Internet 20=NetworkAdapters 21=VM-Detect 22=Auto-Update\n";
     std::cout << "  23=SecurityMitigations 24=UAC 25=WindowsUpdate\n";
-    std::cout << "  26=CPU-V 27=HWID-Spoofer 28=Activation\n";
+    std::cout << "  26=CPU-V 27=HWID-Spoofer 28=Activation 29=BrowserPermission\n";
+    std::cout << "  30=Store/Xbox 31=Crash-History 32=SiteCertificate\n";
 }
 
 CLIConfig Helper::parseCLI(int argc, char* argv[])
 {
     CLIConfig config;
-    // v1.2.2: only 1-28 are valid check ids; everything else is reported
+    // v1.2.2: only 1-32 are valid check ids; everything else is reported
     auto parseIds = [](const std::string& val, std::vector<int>& dest, const char* flag) {
         std::stringstream ss(val);
         std::string token;
         while (std::getline(ss, token, ',')) {
             int id = -1;
             try { id = std::stoi(token); } catch (...) { id = -1; }
-            if (id < 1 || id > 28) {
+            if (id < 1 || id > 32) {
                 std::cout << "[!] Ignored invalid check number for " << flag
-                    << ": \"" << token << "\" (valid: 1-28)\n";
+                    << ": \"" << token << "\" (valid: 1-32)\n";
                 continue;
             }
             dest.push_back(id);
@@ -1005,11 +1006,11 @@ CLIConfig Helper::parseCLI(int argc, char* argv[])
         }
         else if (arg == "--skip") {
             if (i + 1 < argc) parseIds(argv[++i], config.skipChecks, "--skip");
-            else std::cout << "[!] --skip needs a check number (1-28)\n";
+            else std::cout << "[!] --skip needs a check number (1-32)\n";
         }
         else if (arg == "--only") {
             if (i + 1 < argc) parseIds(argv[++i], config.onlyChecks, "--only");
-            else std::cout << "[!] --only needs a check number (1-28)\n";
+            else std::cout << "[!] --only needs a check number (1-32)\n";
         }
         else if (arg == "--export") {
             if (i + 1 < argc) config.exportPath = argv[++i];
@@ -1165,7 +1166,11 @@ void Helper::backupRegistryKey(HKEY hKeyParent, const std::string& subkey)
         (hKeyParent == HKEY_CURRENT_USER) ? "HKCU\\" :
         (hKeyParent == HKEY_CLASSES_ROOT) ? "HKCR\\" :
         (hKeyParent == HKEY_USERS) ? "HKU\\" : "";
-    std::string cmd = "reg export \"" + hivePrefix + subkey + "\" \"" + exportPath + "\" /y 2>nul";
+    std::string cmd = "reg export \"" + hivePrefix + subkey + "\" \"" + exportPath + "\" /y";
+    // v1.2.4: export the 64-bit view from the x86 build too (the undo import
+    // must restore the key the 64-bit system actually reads)
+    if (hKeyParent == HKEY_LOCAL_MACHINE) cmd += " /reg:64";
+    cmd += " 2>nul";
     runSystemCommand(cmd.c_str());
     RegCloseKey(hKey);
 
@@ -2733,35 +2738,44 @@ void Checks::disableChromeProtection()
 
     Helper::backupRegistryKey(HKEY_LOCAL_MACHINE, "SOFTWARE\\Policies\\Google\\Chrome");
 
-    DWORD status;
-    if (Helper::readDwordValueRegistry(HKEY_LOCAL_MACHINE, "SOFTWARE\\Policies\\Google\\Chrome",
-        "SafeBrowsingProtectionLevel", &status)) {
-        // v1.2.2 bugfix: 0 = NoProtection (off), 1 = Standard Protection (ON!) -
-        // the check used to treat 1 as "already disabled" and wrote 1, so Safe
-        // Browsing stayed enabled while the tool reported success
-        if (status == 0x00000000) {
-            Helper::printSuccess("- Chrome protection is already disabled", false);
-            Helper::recordResult("Chrome Protection", "OK", "Already disabled");
-            return;
-        }
+    DWORD status = 1;
+    DWORD downloadStatus = 1;
+    const bool statusKnown = Helper::readDwordValueRegistry(HKEY_LOCAL_MACHINE,
+        "SOFTWARE\\Policies\\Google\\Chrome", "SafeBrowsingProtectionLevel", &status);
+    const bool downloadKnown = Helper::readDwordValueRegistry(HKEY_LOCAL_MACHINE,
+        "SOFTWARE\\Policies\\Google\\Chrome", "DownloadRestrictions", &downloadStatus);
+    // v1.2.2 bugfix: 0 = NoProtection (off), 1 = Standard Protection (ON!) -
+    // the check used to treat 1 as "already disabled" and wrote 1, so Safe
+    // Browsing stayed enabled while the tool reported success.
+    // v1.2.4: DownloadRestrictions=0 disables Chrome's download blocking too.
+    if (statusKnown && status == 0x00000000 &&
+        downloadKnown && downloadStatus == 0x00000000) {
+        Helper::printSuccess("- Chrome protection is already disabled", false);
+        Helper::recordResult("Chrome Protection", "OK", "Already disabled");
+        return;
     }
 
-    if (!Helper::requestChange("Disable Chrome Safe Browsing protection policy")) {
+    if (!Helper::requestChange("Disable Chrome protection")) {
         Helper::recordResult("Chrome Protection", "WARN", "Enabled - policy change pending approval");
         return;
     }
 
-    HKEY hKey = NULL; DWORD disp; DWORD value = 0x00000000; // v1.2.2: 0 = NoProtection (Chrome policy)
+    HKEY hKey = NULL; DWORD disp; DWORD value = 0x00000000;
     LONG createKey = RegCreateKeyEx(HKEY_LOCAL_MACHINE, "SOFTWARE\\Policies\\Google\\Chrome",
         0, NULL, REG_OPTION_NON_VOLATILE, KEY_READ | KEY_WRITE, NULL, &hKey, &disp);
-    // v1.2.2 bugfix: policy value was 1 (= Standard Protection, i.e. STILL ON)
-    LONG createDWORD = (createKey == ERROR_SUCCESS)
-        ? RegSetValueEx(hKey, "SafeBrowsingProtectionLevel", NULL, REG_DWORD, (const BYTE*)&value, sizeof(value))
-        : createKey;
-    if (createKey == ERROR_SUCCESS) RegCloseKey(hKey);
+    LONG writeSafeBrowsing = ERROR_INVALID_HANDLE;
+    LONG writeDownloads = ERROR_INVALID_HANDLE;
+    if (createKey == ERROR_SUCCESS) {
+        writeSafeBrowsing = RegSetValueEx(hKey, "SafeBrowsingProtectionLevel", NULL, REG_DWORD,
+            (const BYTE*)&value, sizeof(value));
+        writeDownloads = RegSetValueEx(hKey, "DownloadRestrictions", NULL, REG_DWORD,
+            (const BYTE*)&value, sizeof(value));
+        RegCloseKey(hKey);
+    }
     Helper::logAppliedChange("reg:SOFTWARE\\Policies\\Google\\Chrome");
 
-    if (createKey == ERROR_SUCCESS && createDWORD == ERROR_SUCCESS) {
+    if (createKey == ERROR_SUCCESS && writeSafeBrowsing == ERROR_SUCCESS &&
+        writeDownloads == ERROR_SUCCESS) {
         Helper::printSuccess("- Successfully disabled Chrome protection", true);
         Helper::recordResult("Chrome Protection", "OK", "Disabled (changed)");
     }
@@ -3122,6 +3136,95 @@ void Checks::checkModifiedOS()
     }
 }
 
+namespace {
+    // v1.2.4: centralized PowerShell call for the new repair checks - output is
+    // captured (no new console window). A timeout keeps its own sentinel so
+    // callers can tell "no output" from "PowerShell hung".
+    std::string runPowerShellScript(const std::string& script, DWORD timeoutMs)
+    {
+        std::string command = "powershell -NoProfile -NonInteractive -Command \"" + script + "\" 2>nul";
+        std::string output = Helper::runSystemCommandWithOutput(command.c_str(), timeoutMs);
+        if (output == "TIMEOUT") return "PS_TIMEOUT";
+        return trimCopy(output);
+    }
+
+    // 1 = BitLocker protection is on, 0 = off, -1 = state could not be read.
+    // The tool must never clear the TPM on an unknown BitLocker state.
+    int bitLockerProtectionState()
+    {
+        std::string output = runPowerShellScript(
+            "$v = Get-BitLockerVolume -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.ProtectionStatus -eq 'On' }; "
+            "if ($v) { 'ON' } elseif ($?) { 'OFF' } else { 'UNKNOWN' }", 20000);
+        if (output == "PS_TIMEOUT" || output.empty()) return -1;
+        if (output.find("ON") != std::string::npos) return 1;
+        if (output.find("OFF") != std::string::npos) return 0;
+        return -1;
+    }
+
+    // v1.2.4: software-side TPM hardening. Clearing the TPM and disabling
+    // auto-provisioning makes the TPM unusable for queries, but the real
+    // switch is still the firmware setting - the BIOS hint stays on screen.
+    // BitLocker MUST be off first (a clear would lock the drive); the check
+    // never disables BitLocker on its own and refuses on an unknown state.
+    void offerTpmSoftwareDisable(const std::string& detail)
+    {
+        std::string state = runPowerShellScript(
+            "try { $t = Get-Tpm -ErrorAction Stop; "
+            "$t.TpmPresent.ToString() + '|' + $t.TpmReady.ToString() + '|' + $t.AutoProvisioning } "
+            "catch { 'TPMERR' }", 20000);
+        Helper::logWrite("  [i] TPM software state: " + state);
+
+        if (state.empty() || state == "PS_TIMEOUT" || state.find("TPMERR") != std::string::npos) {
+            Helper::recordResult("TPM", "FAIL", "Enabled" + detail + " - software state unreadable");
+            return;
+        }
+        const std::string lowered = toLowerCopy(state);
+        const bool ready = lowered.find("|true|") != std::string::npos;
+        const bool autoDisabled = lowered.find("|disabled") != std::string::npos;
+        if (!ready && autoDisabled) {
+            Helper::printConcern("- TPM is enabled - software side is already hardened, disable TPM in BIOS " + biosHint("tpm"));
+            Helper::recordResult("TPM", "WARN",
+                "Enabled - software side cleared, disable in BIOS");
+            return;
+        }
+        const int bitLocker = bitLockerProtectionState();
+        if (bitLocker != 0) {
+            Helper::printConcern(bitLocker > 0
+                ? "- TPM is enabled and BitLocker is ON - disable BitLocker first "
+                  "(Disable-BitLocker -MountPoint \"C:\") and rerun"
+                : "- TPM is enabled but the BitLocker state could not be read - "
+                  "TPM clear skipped to avoid a locked drive");
+            Helper::recordResult("TPM", "FAIL",
+                bitLocker > 0 ? "Enabled + BitLocker on - disable BitLocker first"
+                              : "Enabled - BitLocker state unknown, TPM clear skipped");
+            return;
+        }
+        if (!Helper::requestChange("Disable TPM auto-provisioning and clear the TPM "
+            "(software side - BIOS disable still recommended)")) {
+            Helper::recordResult("TPM", "WARN", "Enabled - TPM clear pending approval");
+            return;
+        }
+
+        std::string output = runPowerShellScript(
+            "$ErrorActionPreference='Stop'; "
+            "Disable-TpmAutoProvisioning | Out-Null; Clear-Tpm | Out-Null; 'OK'", 90000);
+        if (output.find("OK") != std::string::npos) {
+            Helper::logAppliedChange("info:TPM was cleared and auto-provisioning was disabled "
+                "(cannot be undone) - disable TPM in BIOS as well");
+            Helper::restartRequired = true;
+            Helper::printSuccess("- TPM auto-provisioning disabled and TPM cleared "
+                "(restart required) - also disable TPM in BIOS", true);
+            Helper::recordResult("TPM", "WARN",
+                "Cleared + auto-provisioning disabled (changed) - still disable TPM in BIOS");
+        }
+        else {
+            Helper::printError("- Failed to clear the TPM / disable auto-provisioning");
+            Helper::recordResult("TPM", "FAIL", "Software-side TPM disable failed");
+        }
+    }
+}
+
 void Checks::checkTPMStatus()
 {
     SetConsoleTitleA("Checking TPM");
@@ -3153,7 +3256,7 @@ void Checks::checkTPMStatus()
 
         if (tpmPresent && tpmRunning) {
             Helper::printError("- TPM is enabled" + detail + ", disable it in BIOS " + biosHint("tpm"));
-            Helper::recordResult("TPM", "FAIL", "Enabled" + detail);
+            offerTpmSoftwareDisable(detail);
         }
         else if (tpmPresent) {
             Helper::printSuccess("- TPM present but not usable (disabled in BIOS)" + detail, false);
@@ -3213,7 +3316,7 @@ void Checks::checkTPMStatus()
 
     if (tpmEnabledFlag && tpmActivatedFlag) {
         Helper::printError("- TPM is enabled" + wmiDetail + ", disable it in BIOS " + biosHint("tpm"));
-        Helper::recordResult("TPM", "FAIL", "Enabled" + wmiDetail);
+        offerTpmSoftwareDisable(wmiDetail);
     }
     else if (tpmEnabledFlag || tpmActivatedFlag) {
         Helper::printConcern("- TPM is partially available (Enabled=" + isEnabled +
@@ -3712,8 +3815,11 @@ namespace {
     LONG writeDwordValue(HKEY parent, const char* subkey, const char* valueName, DWORD value)
     {
         HKEY hKey = NULL; DWORD disp = 0;
+        // v1.2.4: KEY_WOW64_64KEY - the x86 build must write the 64-bit view
+        // (SoftwareProtectionPlatform is redirected; SPP never reads the
+        // WOW6432Node copy, which is why the watermark stayed before)
         LONG rc = RegCreateKeyEx(parent, subkey, 0, NULL, REG_OPTION_NON_VOLATILE,
-            KEY_READ | KEY_WRITE, NULL, &hKey, &disp);
+            KEY_READ | KEY_WRITE | KEY_WOW64_64KEY, NULL, &hKey, &disp);
         if (rc != ERROR_SUCCESS) return rc;
         rc = RegSetValueEx(hKey, valueName, NULL, REG_DWORD,
             (const BYTE*)&value, sizeof(value));
@@ -3728,33 +3834,132 @@ namespace {
     // only pending approval or the write failed the result is recorded here.
     bool offerActivationWatermarkHide(const std::string& stateMsg)
     {
+        const char* actKey =
+            "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\SoftwareProtectionPlatform\\Activation";
+
+        // already hidden? then never ask again on every run
+        DWORD notification = 0;
+        DWORD manual = 0;
+        DWORD paint = 1;
+        const bool notificationSet = Helper::readDwordValueRegistry(HKEY_LOCAL_MACHINE,
+            actKey, "NotificationDisabled", &notification) && notification == 1;
+        const bool manualSet = Helper::readDwordValueRegistry(HKEY_LOCAL_MACHINE,
+            actKey, "Manual", &manual) && manual == 1;
+        const bool paintSet = Helper::readDwordValueRegistry(HKEY_CURRENT_USER,
+            "Control Panel\\Desktop", "PaintDesktopVersion", &paint) && paint == 0;
+        if (notificationSet && manualSet && paintSet) {
+            Helper::printSuccess("- Activation watermark is already hidden", false);
+            Helper::recordResult("Activation", "OK", stateMsg + " - watermark already hidden");
+            return true;
+        }
+
         if (!Helper::requestChange("Hide the activation watermark (cosmetic - does not activate Windows)")) {
             Helper::recordResult("Activation", "WARN", stateMsg + " - watermark hide pending approval");
             return false;
         }
 
-        const char* actKey =
-            "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\SoftwareProtectionPlatform\\Activation";
         Helper::backupRegistryKey(HKEY_LOCAL_MACHINE, actKey);
         Helper::backupRegistryKey(HKEY_CURRENT_USER, "Control Panel\\Desktop");
 
-        // NotificationDisabled=1 stops the notification-mode watermark, and
-        // PaintDesktopVersion=0 hides the desktop watermark layer - both need
-        // a restart to take effect (restartRequired is set below)
+        // NotificationDisabled=1 is the documented toggle; Manual=1 is the
+        // fallback used by current Windows 10/11 scripts; PaintDesktopVersion=0
+        // additionally hides build/Insider/Evaluation text
         LONG rc1 = writeDwordValue(HKEY_LOCAL_MACHINE, actKey, "NotificationDisabled", 1);
-        LONG rc2 = writeDwordValue(HKEY_CURRENT_USER, "Control Panel\\Desktop",
+        LONG rc2 = writeDwordValue(HKEY_LOCAL_MACHINE, actKey, "Manual", 1);
+        LONG rc3 = writeDwordValue(HKEY_CURRENT_USER, "Control Panel\\Desktop",
             "PaintDesktopVersion", 0);
-        if (rc1 == ERROR_SUCCESS && rc2 == ERROR_SUCCESS) {
+
+        // log each successful write separately so a partial result is still
+        // covered by the undo (and never reported as a silent success)
+        if (rc1 == ERROR_SUCCESS || rc2 == ERROR_SUCCESS)
             Helper::logAppliedChange("reg:" + std::string(actKey));
-            Helper::logAppliedChange("reg:Control Panel\\Desktop");
+        if (rc3 == ERROR_SUCCESS) Helper::logAppliedChange("reg:Control Panel\\Desktop");
+
+        if (rc1 == ERROR_SUCCESS && rc2 == ERROR_SUCCESS && rc3 == ERROR_SUCCESS) {
             Helper::restartRequired = true;
-            Helper::printSuccess("- Activation watermark hidden (restart required to apply)", true);
+            // SPP/Explorer cache the watermark: restart Explorer so the change
+            // is visible immediately instead of "after the next reboot"
+            Helper::printConcern("- Restarting Explorer to apply the watermark change...");
+            Helper::runSystemCommand("taskkill /f /im explorer.exe");
+            Sleep(500);
+            Helper::runSystemCommand("start explorer.exe");
+            Helper::printSuccess("- Activation watermark hidden (Explorer restarted)", true);
             Helper::recordResult("Activation", "OK", stateMsg + " - watermark hidden (cosmetic)");
             return true;
+        }
+        if (rc1 == ERROR_SUCCESS || rc2 == ERROR_SUCCESS || rc3 == ERROR_SUCCESS) {
+            Helper::printConcern("- Activation watermark partially applied (one key failed) - "
+                "restart Windows to apply what was written");
+            Helper::recordResult("Activation", "WARN", stateMsg + " - watermark hide partial");
+            return false;
         }
         Helper::printError("- Failed to hide the activation watermark");
         Helper::recordResult("Activation", "FAIL", stateMsg + " - watermark hide failed");
         return false;
+    }
+}
+
+namespace {
+    // v1.2.4 perf: activation is queried once in the background at startup and
+    // cached; the check itself then never sits on a silent WMI/PowerShell call
+    // after the spoofer line.
+    std::once_flag g_activationOnce;
+    std::string g_activationToken;
+    std::string g_activationSource;
+    long long g_activationMs = 0;
+
+    std::string queryActivationScript(const char* script)
+    {
+        std::string command = std::string("powershell -NoProfile -NonInteractive -Command \"") +
+            script + "\" 2>nul";
+        std::string output = trimCopy(Helper::runSystemCommandWithOutput(command.c_str(), 30000));
+        if (output == "TIMEOUT") return "";
+        return output;
+    }
+
+    std::string runActivationStatusQuery()
+    {
+        const auto started = std::chrono::steady_clock::now();
+        std::string out = queryActivationScript(
+            "$a = '55c92734-d682-4d71-983e-d6ec3f16059f'; "
+            "$q = 'SELECT LicenseStatus FROM SoftwareLicensingProduct WHERE ApplicationId=' + [char]39 + $a + [char]39 + ' AND PartialProductKey IS NOT NULL'; "
+            "$p = Get-CimInstance -Query $q | Select-Object -First 1; "
+            "if ($p) { $p.LicenseStatus } else { 'NA' }");
+        std::string token = out.substr(0, out.find_first_of("\r\n \t"));
+        bool numeric = !token.empty() &&
+            token.find_first_not_of("0123456789") == std::string::npos;
+        std::string source = "filtered";
+
+        if (!numeric) {
+            // second attempt: ApplicationId only (some systems leave the PPK
+            // predicate empty but still expose the Windows row)
+            out = queryActivationScript(
+                "$a = '55c92734-d682-4d71-983e-d6ec3f16059f'; "
+                "$q = 'SELECT LicenseStatus,PartialProductKey FROM SoftwareLicensingProduct WHERE ApplicationId=' + [char]39 + $a + [char]39; "
+                "$p = Get-CimInstance -Query $q | Where-Object { $_.PartialProductKey } | Select-Object -First 1; "
+                "if ($p) { $p.LicenseStatus } else { 'NA' }");
+            token = out.substr(0, out.find_first_of("\r\n \t"));
+            numeric = !token.empty() &&
+                token.find_first_not_of("0123456789") == std::string::npos;
+            source = "appid";
+        }
+
+        if (!numeric) {
+            // last fallback: old full enumeration (localized Name fallback included)
+            out = queryActivationScript(
+                "$a = '55c92734-d682-4d71-983e-d6ec3f16059f'; "
+                "$p = Get-CimInstance -ClassName SoftwareLicensingProduct | "
+                "Where-Object { $_.PartialProductKey -and ($_.ApplicationId -eq $a -or $_.Name -like 'Windows*') } | "
+                "Select-Object -First 1; "
+                "if ($p) { $p.LicenseStatus } else { 'NA' }");
+            token = out.substr(0, out.find_first_of("\r\n \t"));
+            source = "full";
+        }
+
+        g_activationSource = source;
+        g_activationMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        return token;
     }
 }
 
@@ -3765,23 +3970,22 @@ void Checks::checkActivation()
 {
     SetConsoleTitleA("Checking Activation Status");
 
-    // v1.2.2: filter by the fixed Windows ApplicationId GUID instead of
-    // Name -like 'Windows*' (product names are localizable); keep the name
-    // filter as a fallback for odd systems
-    std::string command =
-        "powershell -NoProfile -NonInteractive -Command \""
-        "$a = '55c92734-d682-4d71-983e-d6ec3f16059f'; "
-        "$p = Get-CimInstance -ClassName SoftwareLicensingProduct | "
-        "Where-Object { $_.PartialProductKey -and ($_.ApplicationId -eq $a -or $_.Name -like 'Windows*') } | "
-        "Select-Object -First 1; "
-        "if ($p) { $p.LicenseStatus } else { 'NA' }\" 2>nul";
-    std::string out = trimCopy(Helper::runSystemCommandWithOutput(command.c_str(), 30000));
-    if (out == "TIMEOUT") out.clear();
-
-    // first token: a LicenseStatus digit, "NA", or PowerShell noise on failure
-    std::string token = out.substr(0, out.find_first_of("\r\n \t"));
+    std::call_once(g_activationOnce, []() {
+        g_activationToken = runActivationStatusQuery();
+    });
+    std::string token = g_activationToken;
     bool numeric = !token.empty() &&
         token.find_first_not_of("0123456789") == std::string::npos;
+    if (!numeric) {
+        // a transient failure in the startup prefetch must not suppress the
+        // watermark offer for the whole run - query again once
+        g_activationToken = runActivationStatusQuery();
+        token = g_activationToken;
+        numeric = !token.empty() &&
+            token.find_first_not_of("0123456789") == std::string::npos;
+    }
+    Helper::logWrite("  [i] Activation query (" + g_activationSource + "): " +
+        std::to_string(g_activationMs) + " ms");
 
     if (token.empty() || token == "NA" || !numeric) {
         // v1.2.2: no console warning for unreadable status - the tool never
@@ -3830,6 +4034,928 @@ void Checks::checkActivation()
         // unknown state - no watermark verdict, keep it read-only
         Helper::recordResult("Activation", "WARN", "Unknown LicenseStatus " + token);
         break;
+    }
+}
+
+namespace {
+    // v1.2.4: "Apps on your device" = the Local Network Access permission. Its
+    // label in the browser UI is localized (German: "Apps auf dem Gerät"), so
+    // nothing here matches translated text - the permission is set through the
+    // Chromium policy LocalNetworkAccessAllowedForUrls, which works in every
+    // browser language and for every profile.
+    std::wstring envFolder(const wchar_t* name)
+    {
+        wchar_t buffer[MAX_PATH] = {};
+        DWORD length = GetEnvironmentVariableW(name, buffer, MAX_PATH);
+        if (length == 0 || length >= MAX_PATH) return L"";
+        return std::wstring(buffer);
+    }
+
+    bool fileExistsW(const std::wstring& path)
+    {
+        if (path.empty()) return false;
+        std::error_code ec;
+        return std::filesystem::exists(std::filesystem::path(path), ec);
+    }
+
+    // The x86 build must bypass WOW64 file-system redirection to see the real
+    // 64-bit Program Files tree (\\?\ prefix disables the redirector).
+    bool fileExistsNative(const std::wstring& path)
+    {
+        if (path.empty()) return false;
+        std::wstring nativePath = path;
+        if (nativePath.rfind(L"\\\\?\\", 0) != 0) nativePath = L"\\\\?\\" + nativePath;
+        std::error_code ec;
+        return std::filesystem::exists(std::filesystem::path(nativePath), ec);
+    }
+
+    // Opera keeps opera.exe inside a versioned subfolder
+    // (%LOCALAPPDATA%\Programs\Opera GX\<version>\opera.exe) - a plain path
+    // check would miss every regular install.
+    bool findFileRecursive(const std::wstring& root, const std::wstring& fileName, int maxDepth)
+    {
+        if (root.empty()) return false;
+        std::error_code ec;
+        if (!std::filesystem::exists(std::filesystem::path(root), ec)) return false;
+        try {
+            for (auto it = std::filesystem::recursive_directory_iterator(
+                     std::filesystem::path(root),
+                     std::filesystem::directory_options::skip_permission_denied, ec);
+                 it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+                if (ec) { ec.clear(); continue; }
+                if (it.depth() >= maxDepth) it.disable_recursion_pending();
+                if (it->is_regular_file(ec) &&
+                    _wcsicmp(it->path().filename().c_str(), fileName.c_str()) == 0) {
+                    return true;
+                }
+            }
+        }
+        catch (...) {
+            // iterator construction can throw on exotic permission setups -
+            // a browser that cannot be inspected simply counts as not installed
+        }
+        return false;
+    }
+
+    // A browser is only reported when it is really registered for this user
+    // (StartMenuInternet) or its binary exists - no phantom entries from
+    // leftover folders.
+    bool browserRegisteredInStartMenu(const char* fragment)
+    {
+        const HKEY roots[] = { HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER };
+        for (HKEY root : roots) {
+            HKEY hKey = NULL;
+            if (RegOpenKeyExA(root, "SOFTWARE\\Clients\\StartMenuInternet", 0,
+                KEY_READ | KEY_WOW64_64KEY, &hKey) != ERROR_SUCCESS) continue;
+            bool found = false;
+            for (DWORD index = 0;; index++) {
+                char name[512] = {};
+                DWORD nameLength = sizeof(name) - 1;
+                LONG rc = RegEnumKeyExA(hKey, index, name, &nameLength, NULL, NULL, NULL, NULL);
+                if (rc == ERROR_MORE_DATA) continue;
+                if (rc != ERROR_SUCCESS) break;
+                if (toLowerCopy(name).find(fragment) != std::string::npos) {
+                    found = true;
+                    break;
+                }
+            }
+            RegCloseKey(hKey);
+            if (found) return true;
+        }
+        return false;
+    }
+
+    bool isChromiumBrowserInstalled(const std::string& id)
+    {
+        const std::wstring localAppData = envFolder(L"LOCALAPPDATA");
+        const std::wstring programFiles = envFolder(L"ProgramFiles");
+        const std::wstring programFilesX86 = envFolder(L"ProgramFiles(x86)");
+        const std::wstring programW6432 = envFolder(L"ProgramW6432");
+
+        if (id == "chrome") {
+            return browserRegisteredInStartMenu("google chrome") ||
+                   fileExistsNative(programW6432 + L"\\Google\\Chrome\\Application\\chrome.exe") ||
+                   fileExistsW(programFiles + L"\\Google\\Chrome\\Application\\chrome.exe") ||
+                   fileExistsW(programFilesX86 + L"\\Google\\Chrome\\Application\\chrome.exe") ||
+                   fileExistsW(localAppData + L"\\Google\\Chrome\\Application\\chrome.exe");
+        }
+        if (id == "edge") {
+            return browserRegisteredInStartMenu("microsoft edge") ||
+                   fileExistsNative(programW6432 + L"\\Microsoft\\Edge\\Application\\msedge.exe") ||
+                   fileExistsW(programFilesX86 + L"\\Microsoft\\Edge\\Application\\msedge.exe") ||
+                   fileExistsW(programFiles + L"\\Microsoft\\Edge\\Application\\msedge.exe");
+        }
+        if (id == "brave") {
+            return browserRegisteredInStartMenu("brave") ||
+                   fileExistsNative(programW6432 + L"\\BraveSoftware\\Brave-Browser\\Application\\brave.exe") ||
+                   fileExistsW(programFiles + L"\\BraveSoftware\\Brave-Browser\\Application\\brave.exe") ||
+                   fileExistsW(programFilesX86 + L"\\BraveSoftware\\Brave-Browser\\Application\\brave.exe") ||
+                   fileExistsW(localAppData + L"\\BraveSoftware\\Brave-Browser\\Application\\brave.exe");
+        }
+        if (id == "opera") {
+            return browserRegisteredInStartMenu("opera") ||
+                   fileExistsW(localAppData + L"\\Programs\\Opera\\opera.exe") ||
+                   findFileRecursive(localAppData + L"\\Programs\\Opera", L"opera.exe", 3) ||
+                   findFileRecursive(localAppData + L"\\Programs\\Opera GX", L"opera.exe", 3) ||
+                   fileExistsNative(programW6432 + L"\\Opera\\opera.exe") ||
+                   fileExistsW(programFiles + L"\\Opera\\opera.exe") ||
+                   fileExistsW(programFilesX86 + L"\\Opera\\opera.exe");
+        }
+        if (id == "vivaldi") {
+            return browserRegisteredInStartMenu("vivaldi") ||
+                   fileExistsW(localAppData + L"\\Vivaldi\\Application\\vivaldi.exe") ||
+                   fileExistsNative(programW6432 + L"\\Vivaldi\\Application\\vivaldi.exe") ||
+                   fileExistsW(programFiles + L"\\Vivaldi\\Application\\vivaldi.exe") ||
+                   fileExistsW(programFilesX86 + L"\\Vivaldi\\Application\\vivaldi.exe");
+        }
+        if (id == "chromium") {
+            return browserRegisteredInStartMenu("chromium") ||
+                   fileExistsW(localAppData + L"\\Chromium\\Application\\chrome.exe") ||
+                   fileExistsNative(programW6432 + L"\\Chromium\\Application\\chrome.exe") ||
+                   fileExistsW(programFiles + L"\\Chromium\\Application\\chrome.exe") ||
+                   fileExistsW(programFilesX86 + L"\\Chromium\\Application\\chrome.exe");
+        }
+        return false;
+    }
+
+    std::string joinLabels(const std::vector<std::string>& items)
+    {
+        std::string result;
+        for (size_t i = 0; i < items.size(); i++) {
+            if (i > 0) result += ", ";
+            result += items[i];
+        }
+        return result;
+    }
+
+    // Does a policy URL pattern cover the given origin? Handles the formats
+    // Chrome accepts ("https://host", "[*.]host", "*.host", "*").
+    bool policyPatternCoversUrl(const std::string& pattern, const std::string& url)
+    {
+        std::string p = toLowerCopy(trimCopy(pattern));
+        std::string u = toLowerCopy(trimCopy(url));
+        while (!p.empty() && p.back() == '/') p.pop_back();
+        while (!u.empty() && u.back() == '/') u.pop_back();
+        if (p.empty() || u.empty()) return false;
+        if (p == "*" || p == u) return true;
+
+        // an explicit scheme must match (http:// must not cover https://)
+        size_t patternScheme = p.find("://");
+        size_t urlScheme = u.find("://");
+        if (patternScheme != std::string::npos && urlScheme != std::string::npos &&
+            p.substr(0, patternScheme) != u.substr(0, urlScheme)) {
+            return false;
+        }
+
+        auto splitPattern = [](const std::string& value, std::string& host, std::string& path) {
+            size_t scheme = value.find("://");
+            size_t start = (scheme == std::string::npos) ? 0 : scheme + 3;
+            size_t slash = value.find('/', start);
+            if (slash == std::string::npos) {
+                host = value.substr(start);
+                path.clear();
+            }
+            else {
+                host = value.substr(start, slash - start);
+                path = value.substr(slash);
+            }
+        };
+        std::string hostPattern, pathPattern, hostUrl, pathUrl;
+        splitPattern(p, hostPattern, pathPattern);
+        splitPattern(u, hostUrl, pathUrl);
+        // a pattern with a real path only covers that exact URL (checked above)
+        if (!pathPattern.empty() && pathPattern != "/") return false;
+
+        if (hostPattern.rfind("[*.]", 0) == 0) hostPattern = hostPattern.substr(4);
+        else if (hostPattern.rfind("*.", 0) == 0) hostPattern = hostPattern.substr(2);
+        if (hostPattern.empty() || hostUrl.empty()) return false;
+        if (hostPattern == hostUrl) return true;
+        return hostUrl.size() > hostPattern.size() + 1 &&
+               hostUrl.compare(hostUrl.size() - hostPattern.size() - 1,
+                   hostPattern.size() + 1, "." + hostPattern) == 0;
+    }
+
+    bool policyListAllowsUrl(HKEY root, const std::string& listKey, const std::string& url)
+    {
+        HKEY hKey = NULL;
+        // KEY_WOW64_64KEY: correct view for 64-bit browsers from the x86 build
+        // too (SOFTWARE\Policies is mapped into both views on 64-bit Windows)
+        if (RegOpenKeyExA(root, listKey.c_str(), 0, KEY_READ | KEY_WOW64_64KEY,
+            &hKey) != ERROR_SUCCESS) return false;
+
+        bool matched = false;
+        for (DWORD index = 0;; index++) {
+            char name[512] = {};
+            DWORD nameLength = sizeof(name) - 1;
+            BYTE data[2048] = {};
+            DWORD dataLength = sizeof(data) - 1;
+            DWORD type = 0;
+            LONG rc = RegEnumValueA(hKey, index, name, &nameLength, NULL, &type,
+                data, &dataLength);
+            if (rc == ERROR_MORE_DATA) continue;   // skip oversized entry, keep looking
+            if (rc != ERROR_SUCCESS) break;
+            // Chromium accepts REG_SZ / REG_EXPAND_SZ list entries only
+            if (type != REG_SZ && type != REG_EXPAND_SZ) continue;
+            data[sizeof(data) - 1] = '\0';
+            std::string value(reinterpret_cast<char*>(data));
+            if (policyPatternCoversUrl(value, url)) {
+                matched = true;
+                break;
+            }
+        }
+        RegCloseKey(hKey);
+        return matched;
+    }
+
+    // v1.2.4: "already done?" checks the machine policy and a user-level HKCU
+    // policy, so the check stays silent when either one already allows the
+    // dashboard instead of asking again on every start.
+    bool policyAllowsUrl(HKEY root, const std::string& policyRoot,
+        const std::string& listName, const std::string& url)
+    {
+        return policyListAllowsUrl(root, policyRoot + "\\" + listName, url);
+    }
+
+    // Adds one REG_SZ value to the policy list. The value name is only an
+    // index ("1", "2", ...) - Chrome reads every value of the subkey, so the
+    // first free number is used and the name is returned for the undo marker.
+    LONG addPolicyUrl(HKEY root, const std::string& policyRoot,
+        const std::string& listName, const std::string& url,
+        std::string* addedValueName)
+    {
+        const std::string subkey = policyRoot + "\\" + listName;
+        HKEY hKey = NULL;
+        DWORD disposition = 0;
+        LONG rc = RegCreateKeyExA(root, subkey.c_str(), 0, NULL, REG_OPTION_NON_VOLATILE,
+            KEY_READ | KEY_WRITE | KEY_WOW64_64KEY, NULL, &hKey, &disposition);
+        if (rc != ERROR_SUCCESS) return rc;
+
+        std::vector<std::string> existingNames;
+        for (DWORD index = 0;; index++) {
+            char name[512] = {};
+            DWORD nameLength = sizeof(name) - 1;
+            rc = RegEnumValueA(hKey, index, name, &nameLength, NULL, NULL, NULL, NULL);
+            if (rc == ERROR_MORE_DATA) continue;
+            if (rc != ERROR_SUCCESS) break;
+            existingNames.push_back(name);
+        }
+
+        std::string valueName;
+        for (int candidate = 1; candidate <= 1000; candidate++) {
+            std::string name = std::to_string(candidate);
+            if (std::find(existingNames.begin(), existingNames.end(), name) == existingNames.end()) {
+                valueName = name;
+                break;
+            }
+        }
+        if (valueName.empty()) {
+            RegCloseKey(hKey);
+            return ERROR_NO_MORE_ITEMS;
+        }
+
+        rc = RegSetValueExA(hKey, valueName.c_str(), 0, REG_SZ,
+            reinterpret_cast<const BYTE*>(url.c_str()),
+            static_cast<DWORD>(url.size() + 1));
+        RegCloseKey(hKey);
+        if (rc == ERROR_SUCCESS && addedValueName != NULL) *addedValueName = valueName;
+        return rc;
+    }
+}
+
+// v1.2.4: grants the Local Network Access permission ("Apps on your device")
+// for the dashboard in every installed Chromium browser. Implemented as the
+// official enterprise policy LocalNetworkAccessAllowedForUrls - one registry
+// write per browser, applies to every profile, needs no browser profile edit
+// and is completely language-independent. The policy is read at browser start
+// (and dynamically refreshed by Chromium), so a restart of the browser may be
+// needed before the permission shows up.
+void Checks::enableBrowserLocalNetworkAccess()
+{
+    SetConsoleTitleA("Allowing local network access in browsers");
+
+    const std::string siteUrl = "https://dash.cheatloverz.store";
+    struct BrowserTarget {
+        const char* id;
+        std::string label;
+        const char* policyRoot;
+    };
+    std::vector<BrowserTarget> targets = {
+        { "chrome",   "Google Chrome", "SOFTWARE\\Policies\\Google\\Chrome" },
+        { "edge",     "Microsoft Edge", "SOFTWARE\\Policies\\Microsoft\\Edge" },
+        { "brave",    "Brave", "SOFTWARE\\Policies\\BraveSoftware\\Brave" },
+        { "opera",    "Opera", "SOFTWARE\\Policies\\OperaSoftware\\Opera" },
+        { "vivaldi",  "Vivaldi", "SOFTWARE\\Policies\\Vivaldi" },
+        { "chromium", "Chromium", "SOFTWARE\\Policies\\Chromium" },
+    };
+    // show the product the user actually installed instead of a generic name
+    if (browserRegisteredInStartMenu("opera gx") ||
+        fileExistsW(envFolder(L"LOCALAPPDATA") + L"\\Programs\\Opera GX")) {
+        targets[3].label = "Opera GX";
+    }
+
+    const std::string lnaList = "LocalNetworkAccessAllowedForUrls";
+    std::vector<std::string> installed;
+    std::vector<std::string> allowed;
+    std::vector<std::string> missing;
+
+    for (const auto& target : targets) {
+        if (!isChromiumBrowserInstalled(target.id)) continue;
+        installed.push_back(target.label);
+        if (policyAllowsUrl(HKEY_LOCAL_MACHINE, target.policyRoot, lnaList, siteUrl) ||
+            policyAllowsUrl(HKEY_CURRENT_USER, target.policyRoot, lnaList, siteUrl)) {
+            allowed.push_back(target.label);
+        }
+        else {
+            missing.push_back(target.label);
+        }
+    }
+
+    if (installed.empty()) {
+        Helper::recordResult("Browser Permission", "SKIPPED",
+            "No supported Chromium browser installed");
+        return;
+    }
+
+    if (missing.empty()) {
+        Helper::printSuccess("- Local network access (\"Apps on your device\") is already allowed in all installed browsers", false);
+        Helper::recordResult("Browser Permission", "OK",
+            "Already allowed in " + joinLabels(allowed));
+        return;
+    }
+
+    const std::string missingList = joinLabels(missing);
+    const std::string change = "Allow local network access (\"Apps on your device\") in " + missingList;
+    if (!Helper::requestChange(change)) {
+        Helper::recordResult("Browser Permission", "WARN",
+            "Not allowed in " + missingList + " - pending approval");
+        return;
+    }
+
+    std::vector<std::string> changed;
+    std::vector<std::string> failed;
+    for (const auto& target : targets) {
+        if (!isChromiumBrowserInstalled(target.id)) continue;
+        if (policyAllowsUrl(HKEY_LOCAL_MACHINE, target.policyRoot, lnaList, siteUrl) ||
+            policyAllowsUrl(HKEY_CURRENT_USER, target.policyRoot, lnaList, siteUrl)) continue;
+
+        std::string valueName;
+        LONG rc = addPolicyUrl(HKEY_LOCAL_MACHINE, target.policyRoot, lnaList, siteUrl, &valueName);
+        // self-verification: never claim success when the repeated check would
+        // still see "missing" on the next start (that is what made the tool
+        // ask again and again)
+        if (rc == ERROR_SUCCESS &&
+            (policyAllowsUrl(HKEY_LOCAL_MACHINE, target.policyRoot, lnaList, siteUrl) ||
+             policyAllowsUrl(HKEY_CURRENT_USER, target.policyRoot, lnaList, siteUrl))) {
+            Helper::logAppliedChange("delvalue:" + std::string(target.policyRoot) +
+                "\\" + lnaList + "|" + valueName + "|" + siteUrl);
+            changed.push_back(target.label);
+        }
+        else {
+            Helper::logWrite("  [i] Browser policy write/verify failed for " +
+                std::string(target.label) + " (rc=" + std::to_string(rc) + ")");
+            failed.push_back(target.label);
+        }
+    }
+
+    if (!changed.empty()) {
+        Helper::printSuccess("- Allowed local network access in " +
+            joinLabels(changed) + " (restart the browser to apply)", true);
+    }
+    if (!failed.empty()) {
+        Helper::printError("- Failed to write the browser policy for " + joinLabels(failed));
+        Helper::recordResult("Browser Permission", "FAIL",
+            "Policy write failed: " + joinLabels(failed));
+        return;
+    }
+    Helper::recordResult("Browser Permission", "OK",
+        "Enabled" + std::string(changed.empty() ? " (already present)" : " (changed)") +
+        " in " + joinLabels(changed.empty() ? allowed : changed));
+}
+
+namespace {
+    // v1.2.4 perf: package enumeration is also cached from the startup prefetch
+    std::once_flag g_storeOnce;
+    std::string g_storeState;
+
+    std::string fetchStorePackageState()
+    {
+        // Windows 10/11: the Store is the required package. The Xbox app is
+        // Microsoft.GamingApp on Win11 and Microsoft.XboxApp on Win10 - a missing
+        // optional app is NOT a problem (it must not trigger the repair on every
+        // run), only a present-but-broken one is.
+        const char* detectScript =
+            "$bad = @(); "
+            "foreach ($n in @('Microsoft.WindowsStore')) { "
+            "$a = Get-AppxPackage $n -ErrorAction SilentlyContinue | Select-Object -First 1; "
+            "if (-not $a) { $bad += ($n + ':missing') } "
+            "elseif ($a.Status -ne 'Ok') { $bad += ($n + ':' + $a.Status) } "
+            "elseif (-not (Test-Path -LiteralPath $a.InstallLocation)) { $bad += ($n + ':nofiles') } "
+            "}; "
+            "foreach ($n in @('Microsoft.GamingApp','Microsoft.XboxApp','Microsoft.XboxGamingOverlay')) { "
+            "$a = Get-AppxPackage $n -ErrorAction SilentlyContinue | Select-Object -First 1; "
+            "if ($a -and (($a.Status -ne 'Ok') -or (-not (Test-Path -LiteralPath $a.InstallLocation)))) { "
+            "$bad += ($n + ':' + $a.Status) } }; "
+            "if ($bad.Count -eq 0) { 'OK' } else { $bad -join ',' }";
+        return runPowerShellScript(detectScript, 60000);
+    }
+}
+
+// v1.2.4: Microsoft Store / Xbox apps broken after a cleanup. Only runs the
+// repair when a package is missing, has a non-OK status or lost its files -
+// re-registers the packages, resets the update cache and the network stack
+// (the Epic/Games sign-in command set). Everything runs silently and goes to
+// the log; no extra console window is opened.
+void Checks::checkXboxStoreHealth()
+{
+    SetConsoleTitleA("Checking Microsoft Store and Xbox apps");
+
+    std::call_once(g_storeOnce, []() {
+        g_storeState = fetchStorePackageState();
+    });
+    const std::string state = g_storeState;
+
+    if (state == "OK") {
+        Helper::recordResult("Store/Xbox", "OK", "Apps look healthy");
+        return;
+    }
+    if (state.empty() || state == "PS_TIMEOUT") {
+        Helper::logWrite("  [i] Store/Xbox package state unreadable");
+        Helper::recordResult("Store/Xbox", "WARN", "State unreadable");
+        return;
+    }
+
+    Helper::printConcern("- Microsoft Store / Xbox apps have a problem (" + state + ")");
+    if (!Helper::requestChange("Repair Microsoft Store / Xbox apps "
+        "(re-register packages, reset update cache and network stack - "
+        "the network reset clears static IP/DNS settings)")) {
+        Helper::recordResult("Store/Xbox", "WARN", "Broken (" + state + ") - repair pending approval");
+        return;
+    }
+
+    // 1) re-register the app packages (silent, no Store window). The script
+    // reports how many registrations actually failed instead of always
+    // claiming success.
+    Helper::printConcern("- Repairing Microsoft Store / Xbox apps - this can take a few minutes...");
+    const char* repairScript =
+        "$err = 0; "
+        "foreach ($n in @('Microsoft.WindowsStore','Microsoft.GamingApp','Microsoft.XboxApp','Microsoft.XboxGamingOverlay')) { "
+        "$p = Get-AppxPackage $n -ErrorAction SilentlyContinue | Select-Object -First 1; "
+        "if ($p -and $p.InstallLocation -and (Test-Path -LiteralPath $p.InstallLocation)) { "
+        "try { Add-AppxPackage -DisableDevelopmentMode -Register ($p.InstallLocation + '\\AppXManifest.xml') "
+        "-ErrorAction Stop } catch { $err++ } "
+        "}; "
+        "if (-not (Get-AppxPackage Microsoft.WindowsStore -ErrorAction SilentlyContinue)) { "
+        "try { Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.WindowsStore_8wekyb3d8bbwe "
+        "-ErrorAction Stop } catch { $err++ } "
+        "}; "
+        "if ($err -eq 0) { 'DONE' } else { 'ERR:' + $err }";
+    std::string output = runPowerShellScript(repairScript, 180000);
+    Helper::logWrite("  [i] Store/Xbox re-register: " + (output.empty() ? "no output" : output));
+    const bool packagesRepaired = output.find("DONE") != std::string::npos;
+
+    // 2) reset the Windows Update cache (the update history blocks re-installs)
+    // Stop-Service never prompts for dependent services (net stop could wait)
+    runPowerShellScript("Stop-Service -Name wuauserv,bits -Force -ErrorAction SilentlyContinue; 'STOPPED'", 60000);
+    std::string cacheOut = runPowerShellScript(
+        "Get-ChildItem -LiteralPath 'C:\\Windows\\SoftwareDistribution' -ErrorAction SilentlyContinue | "
+        "Remove-Item -Recurse -Force -ErrorAction SilentlyContinue; 'CLEARED'", 90000);
+    Helper::logWrite("  [i] SoftwareDistribution reset: " + cacheOut);
+    runPowerShellScript("Start-Service -Name wuauserv,bits -ErrorAction SilentlyContinue; 'STARTED'", 60000);
+
+    // 3) reset the network stack (Epic Games sign-in / Store download issues)
+    const char* networkCommands[] = {
+        "netsh winsock reset",
+        "netsh int ip reset",
+        "netsh interface ipv4 reset",
+        "netsh interface ipv6 reset",
+        "ipconfig /flushdns",
+    };
+    int networkFailures = 0;
+    for (const char* command : networkCommands) {
+        std::string netOut = trimCopy(Helper::runSystemCommandWithOutput(command, 60000));
+        Helper::logWrite("  [i] " + std::string(command) + ": " +
+            (netOut.empty() ? "ok" : netOut.substr(0, 300)));
+        if (netOut.find("TIMEOUT") != std::string::npos) networkFailures++;
+    }
+
+    Helper::logAppliedChange("info:Microsoft Store / Xbox apps were re-registered, the Windows Update "
+        "cache was cleared and the network stack was reset (reboot recommended; sfc /scannow can be run manually)");
+    Helper::restartRequired = true;
+    if (packagesRepaired) {
+        Helper::printSuccess("- Microsoft Store / Xbox repair done "
+            "(packages re-registered, update cache + network stack reset, reboot recommended)", true);
+        Helper::recordResult("Store/Xbox", "OK",
+            "Repaired (changed)" + std::string(networkFailures > 0 ? " - some network resets timed out" : ""));
+    }
+    else {
+        Helper::printConcern("- Store/Xbox repair ran, but some packages could not be re-registered - "
+            "see the log; a reboot and a second run may be needed");
+        Helper::recordResult("Store/Xbox", "WARN",
+            "Repair incomplete - package re-register failed (see log)");
+    }
+}
+
+namespace {
+    std::once_flag g_crashOnce;
+    std::string g_crashOutput;
+
+    std::string fetchCrashHistory()
+    {
+        const char* script =
+            "$e = Get-WinEvent -FilterHashtable @{LogName='System'; Id=1001; "
+            "ProviderName='Microsoft-Windows-WER-SystemErrorReporting'} -MaxEvents 5 -ErrorAction SilentlyContinue; "
+            "foreach ($x in $e) { $m = $x.Message; "
+            "if ($m -match '0x[0-9a-fA-F]{8}') { $Matches[0].ToLower() + '|' + $x.TimeCreated.ToString('yyyy-MM-dd HH:mm') } }";
+        return runPowerShellScript(script, 30000);
+    }
+}
+
+// v1.2.4 perf: warm the silent slow checks in the background while the first
+// checks run. Without this, activation and Store enumeration happened right
+// after the HWID-spoofer line and the console looked frozen for seconds.
+void Checks::prefetchSlowChecks()
+{
+    std::thread([]() {
+        std::call_once(g_activationOnce, []() {
+            g_activationToken = runActivationStatusQuery();
+        });
+        std::call_once(g_storeOnce, []() {
+            g_storeState = fetchStorePackageState();
+        });
+        std::call_once(g_crashOnce, []() {
+            g_crashOutput = fetchCrashHistory();
+        });
+    }).detach();
+}
+
+// v1.2.4: reads the last bugcheck codes from the System event log. Pure
+// information - log only, no console line and no automatic repair: a
+// CRITICAL_PROCESS_DIED (0xEF) needs WinRE (offline SFC/DISM/CHKDSK), which
+// cannot run from inside Windows.
+void Checks::checkCrashHistory()
+{
+    SetConsoleTitleA("Checking crash history");
+
+    std::call_once(g_crashOnce, []() {
+        g_crashOutput = fetchCrashHistory();
+    });
+    const std::string output = g_crashOutput;
+
+    if (output == "PS_TIMEOUT") {
+        Helper::recordResult("Crash History", "INFO", "Crash history read timed out");
+        return;
+    }
+    if (output.empty()) {
+        Helper::recordResult("Crash History", "INFO", "No bugcheck events found");
+        return;
+    }
+
+    const std::string lowered = toLowerCopy(output);
+    bool criticalProcessDied = lowered.find("0x000000ef") != std::string::npos;
+    Helper::logWrite("  [i] Recent bugcheck events:");
+    std::stringstream lines(output);
+    std::string line;
+    while (std::getline(lines, line)) {
+        line = trimCopy(line);
+        if (line.empty()) continue;
+        Helper::logWrite("      " + line);
+    }
+
+    if (criticalProcessDied) {
+        Helper::logWrite("  [i] CRITICAL_PROCESS_DIED (0xEF) detected - repair from WinRE:");
+        Helper::logWrite("      sfc /scannow /offbootdir=C:\\ /offwindir=C:\\Windows");
+        Helper::logWrite("      DISM /Image:C:\\ /Cleanup-Image /RestoreHealth");
+        Helper::logWrite("      chkdsk /f");
+        Helper::recordResult("Crash History", "INFO",
+            "CRITICAL_PROCESS_DIED (0xEF) found - WinRE steps in log");
+    }
+    else {
+        Helper::recordResult("Crash History", "INFO", "Bugcheck events found - see log");
+    }
+}
+
+namespace {
+    // v1.2.4: dashboard TLS repair. A cert error is only auto-fixed when the
+    // sole failure is an untrusted issuer (missing root or SSL inspection);
+    // date/name/usage errors are reported and never "trusted away".
+    std::atomic<DWORD> g_winHttpSecureFailureFlags{ 0 };
+
+    void CALLBACK winHttpSecureFailureCallback(HINTERNET, DWORD_PTR, DWORD status,
+        LPVOID info, DWORD)
+    {
+        if (status == WINHTTP_CALLBACK_STATUS_SECURE_FAILURE && info != NULL) {
+            g_winHttpSecureFailureFlags.store(*static_cast<DWORD*>(info));
+        }
+    }
+
+    DWORD callbackFlagsToIgnoreFlags(DWORD callbackFlags)
+    {
+        DWORD flags = 0;
+        if (callbackFlags & WINHTTP_CALLBACK_STATUS_FLAG_INVALID_CA)
+            flags |= SECURITY_FLAG_IGNORE_UNKNOWN_CA;
+        if (callbackFlags & WINHTTP_CALLBACK_STATUS_FLAG_CERT_DATE_INVALID)
+            flags |= SECURITY_FLAG_IGNORE_CERT_DATE_INVALID;
+        if (callbackFlags & WINHTTP_CALLBACK_STATUS_FLAG_CERT_CN_INVALID)
+            flags |= SECURITY_FLAG_IGNORE_CERT_CN_INVALID;
+        if (callbackFlags & WINHTTP_CALLBACK_STATUS_FLAG_CERT_WRONG_USAGE)
+            flags |= SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
+        return flags;
+    }
+
+    struct TlsProbeResult {
+        bool connected = false;
+        DWORD ignoreFlags = 0;
+    };
+
+    struct TrustedCertificate {
+        std::string store;   // "ROOT" or "CA"
+        std::string thumb;   // SHA-1, uppercase hex
+    };
+
+    TlsProbeResult probeDashboardTls(DWORD ignoreMask)
+    {
+        TlsProbeResult result;
+        g_winHttpSecureFailureFlags.store(0);
+        HINTERNET session = WinHttpOpen(L"CL-Setup/1.2.4",
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+            WINHTTP_NO_PROXY_BYPASS, 0);
+        if (session == NULL) return result;
+        WinHttpSetTimeouts(session, 5000, 5000, 8000, 8000);
+        HINTERNET connect = WinHttpConnect(session, L"dash.cheatloverz.store",
+            INTERNET_DEFAULT_HTTPS_PORT, 0);
+        if (connect == NULL) { WinHttpCloseHandle(session); return result; }
+        HINTERNET request = WinHttpOpenRequest(connect, L"GET", L"/",
+            NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+        if (request == NULL) {
+            WinHttpCloseHandle(connect);
+            WinHttpCloseHandle(session);
+            return result;
+        }
+        if (ignoreMask != 0) {
+            WinHttpSetOption(request, WINHTTP_OPTION_SECURITY_FLAGS, &ignoreMask, sizeof(ignoreMask));
+        }
+        WinHttpSetStatusCallback(request, winHttpSecureFailureCallback,
+            WINHTTP_CALLBACK_FLAG_SECURE_FAILURE, 0);
+        BOOL sent = WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+            WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+        BOOL received = sent ? WinHttpReceiveResponse(request, NULL) : FALSE;
+        const DWORD lastError = GetLastError();
+        DWORD flags = 0;
+        DWORD flagsLength = sizeof(flags);
+        WinHttpQueryOption(request, WINHTTP_OPTION_SECURITY_FLAGS, &flags, &flagsLength);
+        flags |= callbackFlagsToIgnoreFlags(g_winHttpSecureFailureFlags.load());
+        result.connected = (received != FALSE) || (lastError == ERROR_WINHTTP_SECURE_FAILURE);
+        result.ignoreFlags = flags;
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connect);
+        WinHttpCloseHandle(session);
+        return result;
+    }
+
+    std::string certificateThumbprint(PCCERT_CONTEXT cert)
+    {
+        BYTE hash[20] = {};
+        DWORD hashLength = sizeof(hash);
+        if (!CertGetCertificateContextProperty(cert, CERT_SHA1_HASH_PROP_ID,
+            hash, &hashLength)) return "";
+        static const char* hex = "0123456789ABCDEF";
+        std::string text;
+        text.reserve(hashLength * 2);
+        for (DWORD i = 0; i < hashLength; i++) {
+            text += hex[(hash[i] >> 4) & 0x0F];
+            text += hex[hash[i] & 0x0F];
+        }
+        return text;
+    }
+
+    // Adds the presented chain to the machine stores: intermediates -> CA,
+    // the chain anchor (top element) -> ROOT. Already-present certs count as
+    // success but are not logged for undo.
+    bool installDashboardChain(PCCERT_CONTEXT leaf, std::vector<TrustedCertificate>* added)
+    {
+        CERT_CHAIN_PARA chainPara = {};
+        chainPara.cbSize = sizeof(chainPara);
+        PCCERT_CHAIN_CONTEXT chain = NULL;
+        DWORD flags = CERT_CHAIN_CACHE_END_CERT | CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL;
+        BOOL built = CertGetCertificateChain(HCCE_LOCAL_MACHINE, leaf, NULL, NULL,
+            &chainPara, flags, NULL, &chain);
+        if (!built) {
+            // no AIA in the cache: allow one URL retrieval for the issuer
+            built = CertGetCertificateChain(HCCE_LOCAL_MACHINE, leaf, NULL, NULL,
+                &chainPara, CERT_CHAIN_CACHE_END_CERT, NULL, &chain);
+        }
+        if (!built || chain == NULL || chain->cChain == 0) {
+            if (chain != NULL) CertFreeCertificateChain(chain);
+            return false;
+        }
+
+        HCERTSTORE rootStore = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
+            CERT_SYSTEM_STORE_LOCAL_MACHINE | CERT_STORE_MAXIMUM_ALLOWED_FLAG, L"ROOT");
+        HCERTSTORE caStore = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
+            CERT_SYSTEM_STORE_LOCAL_MACHINE | CERT_STORE_MAXIMUM_ALLOWED_FLAG, L"CA");
+        bool ok = rootStore != NULL && caStore != NULL;
+
+        if (ok) {
+            PCERT_SIMPLE_CHAIN simple = chain->rgpChain[0];
+            const DWORD count = simple->cElement;
+            for (DWORD i = 0; i < count; i++) {
+                PCCERT_CONTEXT cert = simple->rgpElement[i]->pCertContext;
+                const bool isLeaf = (i == 0);
+                const bool isTop = (i + 1 == count);
+                if (isLeaf && !isTop) continue;   // leaf is not a trust anchor
+                const bool selfSigned = CertCompareCertificateName(
+                    cert->dwCertEncodingType, &cert->pCertInfo->Subject,
+                    &cert->pCertInfo->Issuer) != FALSE;
+                HCERTSTORE store = (isTop || selfSigned) ? rootStore : caStore;
+                const char* storeName = (store == rootStore) ? "ROOT" : "CA";
+
+                BOOL stored = CertAddCertificateContextToStore(store, cert,
+                    CERT_STORE_ADD_NEW, NULL);
+                if (!stored) {
+                    if (GetLastError() != CRYPT_E_EXISTS) {
+                        ok = false;
+                        break;
+                    }
+                }
+                else if (added != NULL) {
+                    TrustedCertificate entry;
+                    entry.store = storeName;
+                    entry.thumb = certificateThumbprint(cert);
+                    if (!entry.thumb.empty()) added->push_back(entry);
+                }
+            }
+        }
+
+        if (rootStore != NULL) CertCloseStore(rootStore, 0);
+        if (caStore != NULL) CertCloseStore(caStore, 0);
+        CertFreeCertificateChain(chain);
+        return ok;
+    }
+
+    bool trustDashboardCertificate(std::vector<TrustedCertificate>* added)
+    {
+        g_winHttpSecureFailureFlags.store(0);
+        HINTERNET session = WinHttpOpen(L"CL-Setup/1.2.4",
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+            WINHTTP_NO_PROXY_BYPASS, 0);
+        if (session == NULL) return false;
+        WinHttpSetTimeouts(session, 5000, 5000, 8000, 8000);
+        HINTERNET connect = WinHttpConnect(session, L"dash.cheatloverz.store",
+            INTERNET_DEFAULT_HTTPS_PORT, 0);
+        if (connect == NULL) { WinHttpCloseHandle(session); return false; }
+        HINTERNET request = WinHttpOpenRequest(connect, L"GET", L"/",
+            NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+        if (request == NULL) {
+            WinHttpCloseHandle(connect);
+            WinHttpCloseHandle(session);
+            return false;
+        }
+
+        DWORD ignore = SECURITY_FLAG_IGNORE_UNKNOWN_CA;
+        WinHttpSetOption(request, WINHTTP_OPTION_SECURITY_FLAGS, &ignore, sizeof(ignore));
+        BOOL sent = WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+            WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
+        BOOL received = sent ? WinHttpReceiveResponse(request, NULL) : FALSE;
+        bool ok = received != FALSE;
+        if (ok) {
+            PCCERT_CONTEXT leaf = NULL;
+            DWORD leafLength = sizeof(leaf);
+            ok = WinHttpQueryOption(request, WINHTTP_OPTION_SERVER_CERT_CONTEXT,
+                &leaf, &leafLength) && leaf != NULL;
+            if (ok) {
+                ok = installDashboardChain(leaf, added);
+                CertFreeCertificateContext(leaf);
+            }
+        }
+
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connect);
+        WinHttpCloseHandle(session);
+        return ok;
+    }
+
+    void removeTrustedCertificates(const std::vector<TrustedCertificate>& certs)
+    {
+        for (const auto& entry : certs) {
+            HCERTSTORE store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
+                CERT_SYSTEM_STORE_LOCAL_MACHINE | CERT_STORE_MAXIMUM_ALLOWED_FLAG,
+                entry.store == "ROOT" ? L"ROOT" : L"CA");
+            if (store == NULL) continue;
+            PCCERT_CONTEXT context = NULL;
+            while ((context = CertEnumCertificatesInStore(store, context)) != NULL) {
+                if (certificateThumbprint(context) == entry.thumb) {
+                    PCCERT_CONTEXT duplicate = CertDuplicateCertificateContext(context);
+                    if (duplicate != NULL) CertDeleteCertificateFromStore(duplicate);
+                    break;
+                }
+            }
+            CertCloseStore(store, 0);
+        }
+    }
+
+    // Chrome 158 renamed the SSL override list to ...ForOrigins; older
+    // Chromium builds still read ...ForUrls. Unknown list names are ignored,
+    // so both are written for maximum coverage across versions.
+    void ensureDashboardSslPolicies(const std::string& siteUrl)
+    {
+        struct Target { const char* id; const char* policyRoot; };
+        const Target targets[] = {
+            { "chrome",   "SOFTWARE\\Policies\\Google\\Chrome" },
+            { "edge",     "SOFTWARE\\Policies\\Microsoft\\Edge" },
+            { "brave",    "SOFTWARE\\Policies\\BraveSoftware\\Brave" },
+            { "opera",    "SOFTWARE\\Policies\\OperaSoftware\\Opera" },
+            { "vivaldi",  "SOFTWARE\\Policies\\Vivaldi" },
+            { "chromium", "SOFTWARE\\Policies\\Chromium" },
+        };
+        const char* lists[] = {
+            "SSLErrorOverrideAllowedForOrigins",
+            "SSLErrorOverrideAllowedForUrls",
+            "CertificateTransparencyEnforcementDisabledForUrls",
+        };
+
+        for (const auto& target : targets) {
+            if (!isChromiumBrowserInstalled(target.id)) continue;
+            for (const char* list : lists) {
+                if (policyAllowsUrl(HKEY_LOCAL_MACHINE, target.policyRoot, list, siteUrl)) continue;
+                std::string valueName;
+                LONG rc = addPolicyUrl(HKEY_LOCAL_MACHINE, target.policyRoot, list,
+                    siteUrl, &valueName);
+                if (rc == ERROR_SUCCESS &&
+                    policyAllowsUrl(HKEY_LOCAL_MACHINE, target.policyRoot, list, siteUrl)) {
+                    Helper::logAppliedChange("delvalue:" + std::string(target.policyRoot) +
+                        "\\" + list + "|" + valueName + "|" + siteUrl);
+                }
+            }
+        }
+    }
+}
+
+// v1.2.4: "Your connection is not private" for the dashboard. Repairs only the
+// untrusted-issuer case by trusting the locally presented chain (missing root
+// or antivirus/proxy SSL inspection) and enables the browser SSL override /
+// CT opt-out for the dashboard. Never hides date/name/usage errors.
+void Checks::checkSiteCertificate()
+{
+    SetConsoleTitleA("Checking dashboard certificate");
+
+    const std::string siteUrl = "https://dash.cheatloverz.store";
+    const DWORD certErrorMask = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
+        SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
+        SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+        SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
+
+    TlsProbeResult probe = probeDashboardTls(0);
+    if (!probe.connected) {
+        Helper::recordResult("Site Certificate", "SKIPPED", "Connection failed");
+        return;
+    }
+    const DWORD certFlags = probe.ignoreFlags & certErrorMask;
+    if (certFlags == 0) {
+        Helper::recordResult("Site Certificate", "OK", "Certificate valid");
+        return;
+    }
+    if (certFlags != SECURITY_FLAG_IGNORE_UNKNOWN_CA) {
+        std::string cause;
+        if (certFlags & SECURITY_FLAG_IGNORE_CERT_DATE_INVALID) cause = "date/time invalid";
+        else if (certFlags & SECURITY_FLAG_IGNORE_CERT_CN_INVALID) cause = "hostname mismatch";
+        else if (certFlags & SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE) cause = "wrong certificate usage";
+        else cause = "certificate error";
+        Helper::printConcern("- Dashboard certificate problem (" + cause + ") - not a trust issue, not auto-fixed");
+        Helper::recordResult("Site Certificate", "WARN", cause);
+        return;
+    }
+
+    Helper::printConcern("- The dashboard certificate is not trusted "
+        "(missing root or antivirus/proxy SSL inspection)");
+    if (!Helper::requestChange("Trust the dashboard certificate chain and allow the browser SSL warning override "
+        "(fixes \"Your connection is not private\")")) {
+        Helper::recordResult("Site Certificate", "WARN",
+            "Certificate not trusted - fix pending approval");
+        return;
+    }
+
+    std::vector<TrustedCertificate> added;
+    if (!trustDashboardCertificate(&added)) {
+        Helper::printError("- Failed to read/install the dashboard certificate chain");
+        Helper::recordResult("Site Certificate", "FAIL", "Certificate trust failed");
+        return;
+    }
+    ensureDashboardSslPolicies(siteUrl);
+
+    TlsProbeResult verify = probeDashboardTls(0);
+    if (verify.connected && (verify.ignoreFlags & certErrorMask) == 0) {
+        for (const auto& entry : added) {
+            Helper::logAppliedChange("cert:" + entry.store + "|" + entry.thumb);
+        }
+        Helper::printSuccess("- Dashboard certificate trusted "
+            "(restart the browser if it still warns)", true);
+        Helper::recordResult("Site Certificate", "OK", "Trusted (changed)");
+    }
+    else {
+        removeTrustedCertificates(added);
+        Helper::printError("- Certificate trust did not fix the dashboard connection");
+        Helper::recordResult("Site Certificate", "FAIL",
+            "Trust installed but verification failed");
     }
 }
 
@@ -3955,7 +5081,11 @@ int Helper::runSystemCommandExitCode(const char* command)
 
 bool Helper::readDwordValueRegistry(HKEY hKeyParent, LPCSTR subkey, LPCSTR valueName, DWORD* readData) {
     HKEY hKey;
-    LONG ret = RegOpenKeyEx(hKeyParent, subkey, 0, KEY_READ, &hKey);
+    // v1.2.4: HKLM reads use the 64-bit view from the x86 build as well
+    // (SoftwareProtectionPlatform and other keys are redirected)
+    REGSAM access = KEY_READ;
+    if (hKeyParent == HKEY_LOCAL_MACHINE) access |= KEY_WOW64_64KEY;
+    LONG ret = RegOpenKeyEx(hKeyParent, subkey, 0, access, &hKey);
     if (ret == ERROR_SUCCESS) {
         DWORD data;
         DWORD len = sizeof(DWORD);

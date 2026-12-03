@@ -13,6 +13,8 @@
         %LOCALAPPDATA%\CL-Setup\applied-changes.log
         markers:  backup:<subkey>|<exported .reg path>
                   reg:<subkey>
+                  delvalue:<subkey>|<value name>|<expected value>
+                  cert:<ROOT|CA>|<sha1 thumbprint>
                   bcdedit:hypervisorlaunchtype=off
                   dism:<featurename>
                   service:WinDefend=disabled
@@ -100,7 +102,8 @@ $regWrites = [ordered]@{
         @{ Sub = '\Real-Time Protection'; Name = 'DisableScanOnRealtimeEnable' }
     )
     'SOFTWARE\Policies\Google\Chrome' = @(
-        @{ Sub = ''; Name = 'SafeBrowsingProtectionLevel' }
+        @{ Sub = ''; Name = 'SafeBrowsingProtectionLevel' },
+        @{ Sub = ''; Name = 'DownloadRestrictions' }
     )
     'SYSTEM\CurrentControlSet\Control\Session Manager\Power' = @(
         @{ Sub = ''; Name = 'HiberbootEnabled' }
@@ -115,7 +118,8 @@ $regWrites = [ordered]@{
         @{ Sub = ''; Name = 'AppCaptureEnabled' }
     )
     'SOFTWARE\Microsoft\Windows NT\CurrentVersion\SoftwareProtectionPlatform\Activation' = @(
-        @{ Sub = ''; Name = 'NotificationDisabled' }
+        @{ Sub = ''; Name = 'NotificationDisabled' },
+        @{ Sub = ''; Name = 'Manual' }
     )
 }
 
@@ -275,6 +279,79 @@ else {
             # no backup exists -> the key/value did not exist before CL Setup
             Write-Warn "no pre-change backup found - removing values added by CL Setup"
             Remove-ToolValues -Key $key -BackupText $null
+        }
+    }
+}
+
+# ------------------------------------------------- 1b) single values added by CL Setup
+# v1.2.4: browser policies (LocalNetworkAccessAllowedForUrls) are list values
+# under a subkey. "reg import" merges instead of deleting, so each written
+# value is recorded with key + value name + the exact data. HKLM only - the
+# tool never writes these values to HKCU.
+$delValues = @($lines | Where-Object { $_.StartsWith('delvalue:') } |
+               ForEach-Object { $_.Substring(9) } | Select-Object -Unique)
+if ($delValues.Count -gt 0) {
+    Write-Step "Values added by CL Setup"
+    foreach ($entry in $delValues) {
+        $parts = $entry.Split('|')
+        if ($parts.Count -lt 2) { continue }
+        $key = $parts[0]
+        $name = $parts[1]
+        $expected = if ($parts.Count -ge 3) { $parts[2] } else { $null }
+        $path = "HKLM:\$key"
+        if (-not (Test-Path -LiteralPath $path)) {
+            Write-Host "  [i] key $key no longer exists" -ForegroundColor DarkGray
+            continue
+        }
+        $props = Get-ItemProperty -Path $path -Name $name -ErrorAction SilentlyContinue
+        if ($null -eq $props) {
+            Write-Host "  [i] value $name under $key was already absent" -ForegroundColor DarkGray
+            continue
+        }
+        if ($expected -and $props.$name -ne $expected) {
+            Write-Warn "kept $name under $key - value was changed after CL Setup"
+            continue
+        }
+        try {
+            Remove-ItemProperty -Path $path -Name $name -ErrorAction Stop
+            Write-Ok "removed value $name under $key"
+            $keyItem = Get-Item -Path $path -ErrorAction SilentlyContinue
+            if ($keyItem -and $keyItem.SubKeyCount -eq 0 -and $keyItem.ValueCount -eq 0) {
+                Remove-Item -Path $path -Force -ErrorAction SilentlyContinue
+            }
+        }
+        catch {
+            Write-Fail "could not remove value $name under $key : $($_.Exception.Message)"
+        }
+    }
+}
+
+# ------------------------------------------------- 1c) certificates added by CL Setup
+# v1.2.4: only the certificate contexts this tool actually inserted are
+# recorded (already-present certs are not logged) - removing them restores the
+# original trust state for the dashboard.
+$certAdds = @($lines | Where-Object { $_.StartsWith('cert:') } |
+              ForEach-Object { $_.Substring(5) } | Select-Object -Unique)
+if ($certAdds.Count -gt 0) {
+    Write-Step "Certificates added by CL Setup"
+    foreach ($entry in $certAdds) {
+        $parts = $entry.Split('|')
+        if ($parts.Count -lt 2) { continue }
+        $storeName = $parts[0]
+        $thumb = $parts[1]
+        if ($storeName -ne 'ROOT' -and $storeName -ne 'CA') { continue }
+        $path = "Cert:\LocalMachine\$storeName\$thumb"
+        if (Test-Path -LiteralPath $path) {
+            try {
+                Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+                Write-Ok "removed certificate $thumb from $storeName"
+            }
+            catch {
+                Write-Fail "could not remove certificate $thumb from $storeName : $($_.Exception.Message)"
+            }
+        }
+        else {
+            Write-Host "  [i] certificate $thumb was already absent from $storeName" -ForegroundColor DarkGray
         }
     }
 }

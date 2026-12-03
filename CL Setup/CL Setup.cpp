@@ -43,6 +43,10 @@ int main(int argc, char* argv[])
     }
 
     Helper::initLogging();
+    // v1.2.4 perf: activation and Store checks are silent PowerShell/WMI calls
+    // that used to run after the spoofer line - prefetch them while the first
+    // checks are still running so the end of the run does not appear to hang
+    Checks::prefetchSlowChecks();
 
     Color::setForegroundColor(Color::Cyan);
     std::cout << "Please wait 1-2 minutes while we run through and check everything\n";
@@ -185,6 +189,25 @@ int main(int argc, char* argv[])
     if (!Helper::isCheckSkipped(28)) Checks::checkActivation();
     else { Helper::recordResult("Activation", "SKIPPED", ""); }
 
+    // v1.2.4: grant "Apps on your device" (Local Network Access) for the
+    // dashboard in every installed Chromium browser - policy based, so it
+    // works in every browser language and for every profile
+    if (!Helper::isCheckSkipped(29)) Checks::enableBrowserLocalNetworkAccess();
+    else { Helper::recordResult("Browser Permission", "SKIPPED", ""); }
+
+    // v1.2.4: support-doc automations (all approval-gated, all silent)
+    if (!Helper::isCheckSkipped(30)) Checks::checkXboxStoreHealth();
+    else { Helper::recordResult("Store/Xbox", "SKIPPED", ""); }
+
+    if (!Helper::isCheckSkipped(31)) Checks::checkCrashHistory();
+    else { Helper::recordResult("Crash History", "SKIPPED", ""); }
+
+    // v1.2.4: "Your connection is not private" on the dashboard - trust the
+    // presented chain (missing root / SSL inspection) and allow the SSL
+    // warning override in the installed browsers
+    if (!Helper::isCheckSkipped(32)) Checks::checkSiteCertificate();
+    else { Helper::recordResult("Site Certificate", "SKIPPED", ""); }
+
     // Count warnings and failures (v1.2.2: under the results mutex - the VCRedist
     // thread may still be finishing, and recordResult is called from threads)
     decltype(Helper::g_results) resultsSnapshot;
@@ -247,6 +270,14 @@ int main(int argc, char* argv[])
             // v1.2.4: the watermark hide is a pending change now - re-run so the
             // approved NotificationDisabled/PaintDesktopVersion write executes
             if (!Helper::isCheckSkipped(28)) Checks::checkActivation();
+            // v1.2.4: approved browser policy writes execute in this re-run
+            if (!Helper::isCheckSkipped(29)) Checks::enableBrowserLocalNetworkAccess();
+            // v1.2.4: the TPM software clear and the Store repair are pending
+            // changes too - re-run so an approval executes them
+            if (!Helper::isCheckSkipped(15)) Checks::checkTPMStatus();
+            if (!Helper::isCheckSkipped(30)) Checks::checkXboxStoreHealth();
+            // v1.2.4: approved certificate trust / SSL override writes
+            if (!Helper::isCheckSkipped(32)) Checks::checkSiteCertificate();
 
             // Re-count after applying changes (v1.2.2: under the results mutex)
             warningCount = 0;
