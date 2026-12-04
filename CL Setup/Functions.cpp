@@ -5211,6 +5211,79 @@ void Checks::checkSiteCertificate()
     }
 }
 
+namespace {
+    // v1.2.6: on Windows 11 the console is often hosted by Windows Terminal -
+    // GetConsoleWindow() then returns a hidden conhost window and maximizing
+    // it does nothing. Find the visible terminal window by title / foreground
+    // process and lock that one instead.
+    struct ConsoleWindowSearch {
+        const std::wstring* marker;
+        HWND result;
+    };
+
+    BOOL CALLBACK findConsoleWindowProc(HWND hwnd, LPARAM lParam)
+    {
+        ConsoleWindowSearch* search = reinterpret_cast<ConsoleWindowSearch*>(lParam);
+        if (!IsWindowVisible(hwnd)) return TRUE;
+        wchar_t title[512] = {};
+        if (GetWindowTextW(hwnd, title, 511) <= 0) return TRUE;
+        if (std::wstring(title).find(*search->marker) != std::wstring::npos) {
+            search->result = hwnd;
+            return FALSE;
+        }
+        return TRUE;
+    }
+
+    bool isTerminalProcess(HWND hwnd)
+    {
+        DWORD processId = 0;
+        GetWindowThreadProcessId(hwnd, &processId);
+        if (processId == 0) return false;
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
+        if (process == NULL) return false;
+        wchar_t path[MAX_PATH] = {};
+        DWORD size = MAX_PATH;
+        bool terminal = false;
+        if (QueryFullProcessImageNameW(process, 0, path, &size)) {
+            const wchar_t* base = wcsrchr(path, L'\\');
+            base = (base != NULL) ? base + 1 : path;
+            terminal = _wcsicmp(base, L"WindowsTerminal.exe") == 0 ||
+                       _wcsicmp(base, L"conhost.exe") == 0 ||
+                       _wcsicmp(base, L"OpenConsole.exe") == 0;
+        }
+        CloseHandle(process);
+        return terminal;
+    }
+
+    HWND findConsoleHostWindow(const std::wstring& marker)
+    {
+        HWND console = GetConsoleWindow();
+        if (console != NULL && IsWindowVisible(console)) return console;
+
+        ConsoleWindowSearch search{ &marker, NULL };
+        EnumWindows(findConsoleWindowProc, reinterpret_cast<LPARAM>(&search));
+        if (search.result != NULL) return search.result;
+
+        HWND foreground = GetForegroundWindow();
+        if (foreground != NULL && IsWindowVisible(foreground) && isTerminalProcess(foreground)) {
+            return foreground;
+        }
+        return console;
+    }
+
+    void maximizeConsoleWindow(HWND hwnd)
+    {
+        if (hwnd == NULL) return;
+        ShowWindow(hwnd, SW_MAXIMIZE);
+        LONG_PTR style = GetWindowLongPtr(hwnd, GWL_STYLE);
+        style &= ~(WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_SIZEBOX | WS_THICKFRAME);
+        SetWindowLongPtr(hwnd, GWL_STYLE, style);
+        SetWindowPos(hwnd, NULL, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+        ShowWindow(hwnd, SW_MAXIMIZE);
+    }
+}
+
 void Helper::setupConsole()
 {
     HANDLE hStdin = GetStdHandle(STD_INPUT_HANDLE);
@@ -5227,33 +5300,26 @@ void Helper::setupConsole()
         SetConsoleMode(hStdout, outMode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
     }
 
-    SetConsoleTitleA("Initializing");
+    SetConsoleTitleA((g_appName + " - Initializing").c_str());
 
-    // v1.2.4: start maximized so every check line is visible without scrolling
-    HWND console = GetConsoleWindow();
-    if (console != NULL) {
-        ShowWindow(console, SW_MAXIMIZE);
-        // v1.2.6: lock the window maximized - remove restore/minimize/resize
-        // buttons and re-maximize if the user still restores it (support
-        // screenshots must show the complete check list)
-        LONG_PTR style = GetWindowLongPtr(console, GWL_STYLE);
-        style &= ~(WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_SIZEBOX | WS_THICKFRAME);
-        SetWindowLongPtr(console, GWL_STYLE, style);
-        SetWindowPos(console, NULL, 0, 0, 0, 0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
-        ShowWindow(console, SW_MAXIMIZE);
+    // v1.2.6: find the visible host window (conhost or Windows Terminal),
+    // maximize it and keep it maximized
+    const std::wstring windowMarker(g_appName.begin(), g_appName.end());
+    HWND console = findConsoleHostWindow(windowMarker);
+    maximizeConsoleWindow(console);
 
-        std::thread([]() {
-            for (;;) {
-                HWND hwnd = GetConsoleWindow();
-                if (hwnd == NULL) return;
-                if (!IsZoomed(hwnd)) {
-                    ShowWindow(hwnd, SW_MAXIMIZE);
-                }
-                Sleep(250);
+    std::thread([console, windowMarker]() {
+        HWND target = console;
+        for (;;) {
+            if (target == NULL || !IsWindow(target)) {
+                target = findConsoleHostWindow(windowMarker);
             }
-        }).detach();
-    }
+            if (target != NULL && !IsZoomed(target)) {
+                ShowWindow(target, SW_MAXIMIZE);
+            }
+            Sleep(250);
+        }
+    }).detach();
 }
 
 void Helper::printSuccess(const std::string& message, bool changed)
