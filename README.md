@@ -41,6 +41,7 @@ The purpose of this program is to help the user setup the CL Client by doing all
 - **Time Sync**: waits until the service is RUNNING, retries with `/rediscover`, and only changes the NTP peer after approval with a registry backup + undo marker
 - **Security Mitigations**: `Locked` markers are written after the BCD change, bcdedit uses `{current}` and captures the error text (blocked = WARN instead of FAIL), DISM pending states are handled, and an unreadable feature state is reported as `unverified`
 
+- **Console stays maximized**: the restore/minimize/resize buttons are removed and a watchdog re-maximizes the window if it is restored - support screenshots always show the complete check list
 ### v1.2.4
 
 **Added**

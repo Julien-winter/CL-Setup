@@ -5229,10 +5229,30 @@ void Helper::setupConsole()
 
     SetConsoleTitleA("Initializing");
 
-    // v1.2.1: start maximized so every check line is visible without scrolling
+    // v1.2.4: start maximized so every check line is visible without scrolling
     HWND console = GetConsoleWindow();
     if (console != NULL) {
         ShowWindow(console, SW_MAXIMIZE);
+        // v1.2.6: lock the window maximized - remove restore/minimize/resize
+        // buttons and re-maximize if the user still restores it (support
+        // screenshots must show the complete check list)
+        LONG_PTR style = GetWindowLongPtr(console, GWL_STYLE);
+        style &= ~(WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_SIZEBOX | WS_THICKFRAME);
+        SetWindowLongPtr(console, GWL_STYLE, style);
+        SetWindowPos(console, NULL, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+        ShowWindow(console, SW_MAXIMIZE);
+
+        std::thread([]() {
+            for (;;) {
+                HWND hwnd = GetConsoleWindow();
+                if (hwnd == NULL) return;
+                if (!IsZoomed(hwnd)) {
+                    ShowWindow(hwnd, SW_MAXIMIZE);
+                }
+                Sleep(250);
+            }
+        }).detach();
     }
 }
 
