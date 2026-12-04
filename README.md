@@ -34,6 +34,14 @@ The purpose of this program is to help the user setup the CL Client by doing all
 - **Undo precision**: `delvalue` removes HKLM values only and only while the data still matches the dashboard URL; added certificates are removed by thumbprint
 - **x86 browser detection**: the 64-bit Program Files tree is checked via `ProgramW6432` / `\\?\` so 64-bit browser installs are found from the x86 build as well
 
+- **AV updater false positive**: SecurityCenter2 rows are filtered by `productState` — only a live (ON) product counts; stale registrations such as "Avast Update Helper" are logged as info instead of failing the check. The uninstall scan also uses the 64-bit view
+- **TPM "State unknown" fixed**: `Get-Tpm` is queried first (admin, fast); the old WMI query only runs as a fallback
+- **VM detection**: SMBIOS Type 1/2, a real Hyper-V `VirtualMachineId` and the virtual disk device id are used instead of key existence; a Hyper-V host with the hypervisor running is reported as "Hyper-V host, not a VM", and the product list now covers VMware7,1, Oracle VM, GCE, Nutanix and OpenStack
+- **Riot Vanguard**: the complete registered `UninstallString` (including `--quiet`) is executed and the result verified; no more stuck GUI or false "manual uninstall needed" (manual removal is a WARN now)
+- **Time Sync**: waits until the service is RUNNING, retries with `/rediscover`, and only changes the NTP peer after approval with a registry backup + undo marker
+- **Security Mitigations**: `Locked` markers are written after the BCD change, bcdedit uses `{current}` and captures the error text (blocked = WARN instead of FAIL), DISM pending states are handled, and an unreadable feature state is reported as `unverified`
+- **Network adapters**: Bluetooth PAN, RAS WAN miniports and Wi-Fi Direct children are no longer classified as removable virtual adapters; adapters that are UP are never proposed for removal
+
 ### v1.2.4
 
 **Added**

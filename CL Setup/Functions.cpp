@@ -89,7 +89,10 @@ namespace {
         if (instanceId.empty()) return false;
         static const char* hardwarePrefixes[] = {
             "pci\\", "usb\\", "pcmcia\\", "1394\\", "scsi\\", "sas\\", "nvme\\",
-            "ide\\", "fibre\\", "mmc\\", "ufs\\", "gpe\\", "acpi\\"
+            "ide\\", "fibre\\", "mmc\\", "ufs\\", "gpe\\", "acpi\\",
+            // v1.2.6: Bluetooth PAN and RAS WAN miniports are children of real
+            // hardware (USB radio / RAS enumerator) and cannot be removed
+            "bth\\", "swd\\msrras", "root\\kdnic"
         };
         std::string lower = toLowerCopy(instanceId);
         for (const char* prefix : hardwarePrefixes) {
@@ -111,13 +114,16 @@ namespace {
 
         // (a) name markers win over the bus check - VMware/VBox sit on PCI\ but are virtual
         static const char* virtualMarkers[] = {
-            "vethernet", "hyper-v", "vmware", "virtualbox", "vbox", "bluetooth", "wan miniport",
+            "vethernet", "hyper-v", "vmware", "virtualbox", "vbox", "wan miniport",
             "km-test", "microsoft wi-fi direct", "microsoft loopback", "isatap", "teredo",
             "6to4", "vpn", "tap", "tun", "wireguard", "nordlynx", "proton", "windscribe", "mullvad",
             "expressvpn", "openvpn", "softether", "anyconnect", "hamachi", "zerotier", "npcap",
             "wsl", "docker", "network bridge", "layered", "pan ", "virtual",
             // v1.2.2: leftovers that stayed behind in v1.2.1
-            "lan-verbindung*", "tailscale", "wintun"
+            "tailscale", "wintun"
+            // v1.2.6: "lan-verbindung*" and "bluetooth" were removed - on a
+            // German Windows every spare adapter is called LAN-Verbindung*, and
+            // the Bluetooth PAN is hardware-backed; removing them always failed
         };
         for (const char* marker : virtualMarkers) {
             if (name.find(marker) != std::string::npos) {
@@ -135,6 +141,10 @@ namespace {
         // (b) bus classification via the PnP device instance
         if (instanceId.empty()) {
             return false; // unknown device -> conservative, keep it
+        }
+        // Wi-Fi Direct / hosted-network children of a physical Wi-Fi card
+        if (toLowerCopy(instanceId).find("vwifimp") != std::string::npos) {
+            return false;
         }
         if (isHardwareBusInstance(instanceId)) {
             return false;
@@ -1366,10 +1376,10 @@ void Checks::checkNetworkAdapters()
             }
         }
 
-        bool hasAddress = adapter->FirstUnicastAddress != NULL;
-        bool hasGateway = adapter->FirstGatewayAddress != NULL;
         bool isLoopback = adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK;
-        bool isUsed = adapter->OperStatus == IfOperStatusUp && !isLoopback && (hasAddress || hasGateway);
+        // v1.2.6: an adapter that is UP is in use - never propose it for removal
+        // just because it has no address yet (DHCP still running, APIPA, ...)
+        bool isUsed = adapter->OperStatus == IfOperStatusUp && !isLoopback;
         std::string reason;
         bool virtualCandidate = !isLoopback && isVirtualAdapter(name, adapter, instanceId, &reason);
         // v1.2.2: only propose removal when we actually have a device instance -
@@ -1539,12 +1549,8 @@ void Checks::checkSecurityMitigations()
         "SYSTEM\\CurrentControlSet\\Control\\DeviceGuard", "EnableVirtualizationBasedSecurity", 0);
     setDword("RequirePlatformSecurityFeatures",
         "SYSTEM\\CurrentControlSet\\Control\\DeviceGuard", "RequirePlatformSecurityFeatures", 0);
-    setDword("DeviceGuard Locked",
-        "SYSTEM\\CurrentControlSet\\Control\\DeviceGuard", "Locked", 1);
     setDword("HVCI Enabled",
         "SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity", "Enabled", 0);
-    setDword("HVCI Locked",
-        "SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity", "Locked", 1);
     setDword("KVA FeatureSettingsOverride",
         "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management", "FeatureSettingsOverride", 3);
     setDword("KVA FeatureSettingsOverrideMask",
@@ -1592,7 +1598,7 @@ void Checks::checkSecurityMitigations()
         else {
             // v1.2.2: check the exit code - bcdedit needs admin rights and fails
             // silently otherwise, which used to report a false "changed to off"
-            int rc = Helper::runSystemCommandExitCode("bcdedit /set hypervisorlaunchtype off");
+            int rc = Helper::runSystemCommandExitCode("bcdedit /set \"{current}\" hypervisorlaunchtype off");
             if (rc == 0) {
                 Helper::logAppliedChange("bcdedit:hypervisorlaunchtype=off");
                 Helper::printSuccess("- Set hypervisor launch type to off", true);
@@ -1600,10 +1606,16 @@ void Checks::checkSecurityMitigations()
                 changed = true;
             }
             else {
-                Helper::printError("- Failed to set hypervisor launch type (bcdedit exit " +
-                    std::to_string(rc) + ")");
-                appendSummary("hypervisorlaunchtype=failed");
-                failed = true;
+                // v1.2.6: a blocked BCD write is not a failed mitigation - the
+                // effective values above may already be correct. Capture the
+                // error text instead of turning it into a bare FAIL.
+                std::string bcdError = trimCopy(Helper::runSystemCommandWithOutput(
+                    "bcdedit /set \"{current}\" hypervisorlaunchtype off 2>&1", 8000));
+                std::string firstLine = bcdError.substr(0, bcdError.find_first_of("\r\n"));
+                Helper::printConcern("- Could not set hypervisor launch type (bcdedit exit " +
+                    std::to_string(rc) + ")" + (firstLine.empty() ? "" : " - " + firstLine));
+                appendSummary("hypervisorlaunchtype=blocked (" + std::to_string(rc) + ")");
+                warning = true;
             }
         }
     }
@@ -1624,7 +1636,14 @@ void Checks::checkSecurityMitigations()
             // could never match (the timeout case fell through to DISM text matching)
             if (psState != "timeout" && psState != "time-out" && !psState.empty()) {
                 // "Disabled" / "Enabled" / "Enable Pending" / "Disable Pending" / "Absent"
-                if (psState.find("disabled") != std::string::npos ||
+                if (psState.find("disablepending") != std::string::npos) {
+                    stateKnown = true; featureEnabled = false;
+                    Helper::restartRequired = true;
+                }
+                else if (psState.find("enablepending") != std::string::npos) {
+                    stateKnown = true; featureEnabled = true;
+                }
+                else if (psState.find("disabled") != std::string::npos ||
                     psState.find("absent") != std::string::npos) {
                     stateKnown = true; featureEnabled = false;
                 }
@@ -1666,8 +1685,9 @@ void Checks::checkSecurityMitigations()
                 stateKnown = true; featureEnabled = true;
             }
             else {
-                Helper::printInfo("Windows feature status is unclear (treated as disabled): " + featureName);
-                appendSummary(featureName + "=likely disabled");
+                Helper::printInfo("Windows feature status is unclear (unverified): " + featureName);
+                appendSummary(featureName + "=unverified");
+                warning = true;
                 return;
             }
         }
@@ -1705,6 +1725,14 @@ void Checks::checkSecurityMitigations()
     checkAndDisableFeature("Microsoft-Hyper-V-Hypervisor");
     checkAndDisableFeature("Microsoft-Hyper-V-All");
 
+    // v1.2.6: write the "Locked" markers LAST - setting them before the BCD
+    // change can make the hypervisor setting firmware/policy-owned and makes
+    // bcdedit fail on some systems
+    setDword("DeviceGuard Locked",
+        "SYSTEM\\CurrentControlSet\\Control\\DeviceGuard", "Locked", 1);
+    setDword("HVCI Locked",
+        "SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity", "Locked", 1);
+
     if (changed) {
         Helper::restartRequired = true;
         Helper::recordResult("Security Mitigations", (failed || warning) ? "WARN" : "OK", "Changed: " + summary);
@@ -1738,10 +1766,13 @@ void Checks::checkVM()
         isVM = true; vmType = vmType.empty() ? "VirtualBox (ACPI)" : vmType + "/VBox-ACPI"; RegCloseKey(hKey);
     }
 
-    // v1.2.2: Hyper-V guest marker (VMGUID value only exists inside guests)
-    if (RegOpenKeyEx(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Virtual Machine\\Guest\\Parameters",
-        0, KEY_READ, &hKey) == ERROR_SUCCESS) {
-        isVM = true; vmType = vmType.empty() ? "Hyper-V" : vmType + "/Hyper-V"; RegCloseKey(hKey);
+    // v1.2.6: the Guest\Parameters *key* also exists on Hyper-V hosts (its
+    // parent is created by the host role) - only a real VirtualMachineId
+    // value proves a guest, so a cloned image cannot false-positive
+    std::string vmId = readRegistryStringValue(HKEY_LOCAL_MACHINE,
+        "SOFTWARE\\Microsoft\\Virtual Machine\\Guest\\Parameters", "VirtualMachineId");
+    if (!vmId.empty()) {
+        isVM = true; vmType = vmType.empty() ? "Hyper-V" : vmType + "/Hyper-V";
     }
 
     SC_HANDLE scm = OpenSCManager(NULL, NULL, SC_MANAGER_CONNECT);
@@ -1755,23 +1786,38 @@ void Checks::checkVM()
         CloseServiceHandle(scm);
     }
 
-    // v1.2.2: firmware identifiers in the BIOS registry block - catches QEMU/KVM,
-    // Bochs, Xen, Parallels etc. that leave no service/registry marker behind
+    // v1.2.6: firmware identity from the raw SMBIOS table (the spoofable
+    // HARDWARE\...\BIOS mirror is only a fallback); add the product strings
+    // the old list missed (VMware7,1, Oracle VM, GCE, Nutanix, OpenStack, ...)
     if (!isVM) {
-        std::string sysMan = toLowerCopy(trimCopy(readRegistryStringValue(HKEY_LOCAL_MACHINE,
-            "HARDWARE\\DESCRIPTION\\System\\BIOS", "SystemManufacturer")));
-        std::string sysProd = toLowerCopy(trimCopy(readRegistryStringValue(HKEY_LOCAL_MACHINE,
-            "HARDWARE\\DESCRIPTION\\System\\BIOS", "SystemProductName")));
-        std::string board = toLowerCopy(trimCopy(readRegistryStringValue(HKEY_LOCAL_MACHINE,
-            "HARDWARE\\DESCRIPTION\\System\\BIOS", "BaseBoardManufacturer")));
-        std::string blob = sysMan + " " + sysProd + " " + board;
+        SmbiosIdentity smb = readSmbiosIdentity();
+        std::string blob;
+        if (smb.valid) {
+            blob = smb.systemManufacturer + " " + smb.systemProduct + " " +
+                   smb.boardManufacturer + " " + smb.boardProduct;
+        }
+        else {
+            blob = readRegistryStringValue(HKEY_LOCAL_MACHINE,
+                "HARDWARE\\DESCRIPTION\\System\\BIOS", "SystemManufacturer") + " " +
+                readRegistryStringValue(HKEY_LOCAL_MACHINE,
+                    "HARDWARE\\DESCRIPTION\\System\\BIOS", "SystemProductName") + " " +
+                readRegistryStringValue(HKEY_LOCAL_MACHINE,
+                    "HARDWARE\\DESCRIPTION\\System\\BIOS", "BaseBoardManufacturer") + " " +
+                readRegistryStringValue(HKEY_LOCAL_MACHINE,
+                    "HARDWARE\\DESCRIPTION\\System\\BIOS", "BaseBoardProduct");
+        }
+        blob = toLowerCopy(trimCopy(blob));
         struct VmHint { const char* needle; const char* label; };
         static const VmHint hints[] = {
             { "qemu", "QEMU/KVM" }, { "bochs", "Bochs" }, { "kvm", "KVM" },
             { "xen", "Xen" }, { "parallels", "Parallels" },
-            { "virtual machine", "Hyper-V" }, { "virtualbox", "VirtualBox" },
-            { "vmware virtual", "VMware" }, { "innotek", "VirtualBox" },
-            { "vbox", "VirtualBox" }, { "bhyve", "bhyve" }, { "amazon ec2", "Nitro" },
+            { "virtual machine", "Hyper-V/Azure/Sandbox" },
+            { "virtualbox", "VirtualBox" }, { "vmware", "VMware" },
+            { "innotek", "VirtualBox" }, { "vbox", "VirtualBox" },
+            { "bhyve", "bhyve" }, { "amazon ec2", "Nitro" },
+            { "google compute", "GCE" }, { "nutanix", "Nutanix" },
+            { "openstack", "OpenStack" }, { "standard pc (", "QEMU" },
+            { "virtio", "virtio" }, { "red hat", "KVM/Red Hat" },
         };
         for (const VmHint& hint : hints) {
             if (blob.find(hint.needle) != std::string::npos) {
@@ -1780,12 +1826,60 @@ void Checks::checkVM()
         }
     }
 
+    // v1.2.6: virtual disk/controller names are an independent guest marker
+    // (SMBIOS spoofing cannot change the disk's PnP device id)
+    if (!isVM) {
+        HKEY diskKey = NULL;
+        if (RegOpenKeyExA(HKEY_LOCAL_MACHINE,
+            "SYSTEM\\CurrentControlSet\\Services\\Disk\\Enum", 0,
+            KEY_READ | KEY_WOW64_64KEY, &diskKey) == ERROR_SUCCESS) {
+            static const char* diskNeedles[] = {
+                "vmware", "vbox", "qemu", "msft virtual disk", "virtio", "red hat"
+            };
+            for (DWORD index = 0;; index++) {
+                char valueName[256] = {};
+                DWORD valueNameLength = sizeof(valueName) - 1;
+                char value[512] = {};
+                DWORD valueLength = sizeof(value) - 1;
+                DWORD type = 0;
+                LONG rc = RegEnumValueA(diskKey, index, valueName, &valueNameLength,
+                    NULL, &type, reinterpret_cast<BYTE*>(value), &valueLength);
+                if (rc != ERROR_SUCCESS) break;
+                if (type != REG_SZ && type != REG_EXPAND_SZ) continue;
+                value[sizeof(value) - 1] = '\0';
+                const std::string disk = toLowerCopy(value);
+                for (const char* needle : diskNeedles) {
+                    if (disk.find(needle) != std::string::npos) {
+                        isVM = true;
+                        vmType = vmType.empty() ? "Virtual disk" : vmType;
+                        break;
+                    }
+                }
+                if (isVM) break;
+            }
+            RegCloseKey(diskKey);
+        }
+    }
+
     if (isVM) {
         Helper::printError("- Running inside a Virtual Machine (" + vmType + ")");
         Helper::recordResult("VM Detection", "FAIL", "Detected: " + vmType);
     }
     else {
-        Helper::recordResult("VM Detection", "OK", "Bare metal");
+        // v1.2.6: a host with Hyper-V/VBS running is not a VM - report it
+        // separately instead of "Bare metal" so the state is clear
+        int regs[4] = {};
+        __cpuid(regs, 1);
+        bool hypervisorActive = (regs[2] & (1u << 31)) != 0;
+        DWORD hypervisorReg = 0;
+        if (Helper::readDwordValueRegistry(HKEY_LOCAL_MACHINE,
+            "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Virtualization",
+            "HypervisorPresent", &hypervisorReg)) {
+            hypervisorActive = hypervisorActive || hypervisorReg != 0;
+        }
+        Helper::recordResult("VM Detection", "OK", hypervisorActive
+            ? "Hyper-V host (hypervisor active), not a VM"
+            : "Bare metal");
     }
 }
 
@@ -2098,11 +2192,12 @@ void Checks::check3rdPartyAntiVirus()
     // WMIC used). The marker tells us whether PowerShell actually ran.
     std::string psCommand =
         "powershell -NoProfile -NonInteractive -Command \""
-        "(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct).displayName; 'CL-AV-DONE'"
-        "\" 2>nul";
+        "try { Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct | "
+        "ForEach-Object { $_.displayName + '|' + $_.productState }; 'CL-AV-OK' } "
+        "catch { 'CL-AV-ERR' }\" 2>nul";
     std::string avOutput = Helper::runSystemCommandWithOutput(psCommand.c_str(), 30000);
     if (avOutput == "TIMEOUT") avOutput.clear();
-    bool psWorked = avOutput.find("CL-AV-DONE") != std::string::npos;
+    bool psWorked = avOutput.find("CL-AV-OK") != std::string::npos;
 
     std::string antivirusList;
     if (psWorked) {
@@ -2110,21 +2205,41 @@ void Checks::check3rdPartyAntiVirus()
         std::string line;
         while (std::getline(avStream, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
-            const std::string wmicPrefix = "displayName="; // tolerate old WMIC-style output
-            if (line.rfind(wmicPrefix, 0) == 0) line = line.substr(wmicPrefix.size());
             line = trimCopy(line);
-            if (line.empty() || line == "CL-AV-DONE") continue;
+            if (line.empty() || line == "CL-AV-OK" || line == "CL-AV-ERR") continue;
 
-            std::string lowered = line;
+            // v1.2.6: "<name>|<productState>" - only state ON (1) is a live
+            // antivirus. OFF/SNOOZED/EXPIRED rows are stale WSC registrations
+            // (e.g. "Avast Update Helper" after an uninstall) and must not fail
+            std::string displayName = line;
+            unsigned long productState = 0;
+            size_t sep = line.rfind('|');
+            if (sep != std::string::npos) {
+                displayName = trimCopy(line.substr(0, sep));
+                productState = strtoul(trimCopy(line.substr(sep + 1)).c_str(), NULL, 10);
+            }
+            const unsigned long state = (productState >> 12) & 0x0F;
+            if (sep != std::string::npos && state != 1) {
+                Helper::logWrite("  [i] Stale antivirus registration: " + displayName +
+                    " (state=" + std::to_string(state) + ")");
+                continue;
+            }
+
+            std::string lowered = displayName;
             std::transform(lowered.begin(), lowered.end(), lowered.begin(),
                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             // "Windows Defender" and the newer "Microsoft Defender Antivirus" display name
             if (lowered.find("windows defender") != std::string::npos ||
                 lowered.find("microsoft defender") != std::string::npos) continue;
-            if (antivirusList.find(line) != std::string::npos) continue;
+            // v1.2.6: updater/helper components are not an AV engine
+            if (lowered.find("update helper") != std::string::npos ||
+                lowered.find("updater") != std::string::npos ||
+                lowered.find("update service") != std::string::npos ||
+                lowered.find("update assistant") != std::string::npos) continue;
+            if (antivirusList.find(displayName) != std::string::npos) continue;
 
             if (!antivirusList.empty()) antivirusList += ", ";
-            antivirusList += line;
+            antivirusList += displayName;
         }
     }
     else {
@@ -2143,7 +2258,7 @@ void Checks::check3rdPartyAntiVirus()
         for (HKEY root : roots) {
             for (const char* uninstallPath : uninstallPaths) {
                 HKEY hKey;
-                if (RegOpenKeyEx(root, uninstallPath, 0, KEY_READ, &hKey) != ERROR_SUCCESS) continue;
+                if (RegOpenKeyEx(root, uninstallPath, 0, KEY_READ | KEY_WOW64_64KEY, &hKey) != ERROR_SUCCESS) continue;
 
                 DWORD idx = 0;
                 char subkeyName[256];
@@ -2158,6 +2273,15 @@ void Checks::check3rdPartyAntiVirus()
                             std::string lowered = display;
                             std::transform(lowered.begin(), lowered.end(), lowered.begin(),
                                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                            if (lowered.find("update helper") != std::string::npos ||
+                                lowered.find("updater") != std::string::npos ||
+                                lowered.find("update service") != std::string::npos ||
+                                lowered.find("update assistant") != std::string::npos) {
+                                RegCloseKey(hSubkey);
+                                subkeyNameSize = sizeof(subkeyName);
+                                ++idx;
+                                continue;
+                            }
                             for (const char* marker : knownAv) {
                                 if (lowered.find(marker) != std::string::npos) {
                                     if (antivirusList.find(display) == std::string::npos) {
@@ -2215,7 +2339,7 @@ void Checks::check3rdPartyAntiVirus()
         bool anyFailed = false;
         HKEY hKey;
         if (RegOpenKeyEx(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
-            0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+            0, KEY_READ | KEY_WOW64_64KEY, &hKey) == ERROR_SUCCESS) {
             DWORD idx = 0; char subkeyName[256]; DWORD subkeyNameSize = sizeof(subkeyName);
             while (RegEnumKeyEx(hKey, idx, subkeyName, &subkeyNameSize, NULL, NULL, NULL, NULL) == ERROR_SUCCESS) {
                 HKEY hSubkey;
@@ -2313,7 +2437,8 @@ void Checks::uninstallRiotVanguard()
 
     HKEY hKey;
     LONG result = RegOpenKeyEx(HKEY_LOCAL_MACHINE,
-        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", 0, KEY_READ, &hKey);
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+        0, KEY_READ | KEY_WOW64_64KEY, &hKey);
     if (result != ERROR_SUCCESS) {
         DWORD err = GetLastError();
         Helper::printError("- Failed to check if Riot Vanguard is installed (Error 6, GLE=" + std::to_string(err) + ")");
@@ -2334,39 +2459,106 @@ void Checks::uninstallRiotVanguard()
         result = RegQueryValueEx(hSubkey, "DisplayName", NULL, NULL, (LPBYTE)displayName, &displayNameSize);
         displayName[sizeof(displayName) - 1] = '\0'; // v1.2.2: force termination
         if (result == ERROR_SUCCESS && strcmp(displayName, "Riot Vanguard") == 0) {
+            // v1.2.6: use the uninstaller this install actually registered -
+            // the old hardcoded installer.exe path made the check report
+            // "manual uninstall needed" when Vanguard lives elsewhere
+            char uninstallString[512] = {};
+            DWORD uninstallSize = sizeof(uninstallString);
+            RegQueryValueEx(hSubkey, "UninstallString", NULL, NULL,
+                (LPBYTE)uninstallString, &uninstallSize);
+            char installLocation[512] = {};
+            DWORD locationSize = sizeof(installLocation);
+            RegQueryValueEx(hSubkey, "InstallLocation", NULL, NULL,
+                (LPBYTE)installLocation, &locationSize);
             RegCloseKey(hSubkey);
             RegCloseKey(hKey);
 
-            if (std::filesystem::exists("C:\\Program Files\\Riot Vanguard\\installer.exe") ||
-                std::filesystem::exists("C:\\Program Files (x86)\\Riot Vanguard\\installer.exe")) {
+            std::vector<std::string> candidates;
+            std::string uninstall = trimCopy(uninstallString);
+            if (!uninstall.empty()) {
+                if (uninstall.front() == '"') {
+                    size_t endQuote = uninstall.find('"', 1);
+                    if (endQuote != std::string::npos) uninstall = uninstall.substr(1, endQuote - 1);
+                }
+                else {
+                    size_t space = uninstall.find(' ');
+                    if (space != std::string::npos) uninstall = uninstall.substr(0, space);
+                }
+                if (!uninstall.empty()) candidates.push_back(uninstall);
+            }
+            std::string location = trimCopy(installLocation);
+            if (!location.empty()) {
+                candidates.push_back(location + "\\installer.exe");
+                candidates.push_back(location + "\\Riot Vanguard\\installer.exe");
+            }
+            candidates.push_back("C:\\Program Files\\Riot Vanguard\\installer.exe");
+            candidates.push_back("C:\\Program Files (x86)\\Riot Vanguard\\installer.exe");
+
+            std::string vgPath;
+            for (const auto& candidate : candidates) {
+                if (std::filesystem::exists(candidate)) {
+                    vgPath = candidate;
+                    break;
+                }
+            }
+
+            if (!vgPath.empty()) {
                 if (!Helper::requestChange("Uninstall Riot Vanguard")) {
                     Helper::printError("- Riot Vanguard is installed");
                     Helper::recordResult("Riot Vanguard", "WARN", "Installed - uninstall pending approval");
                     return;
                 }
 
-                if (!Helper::cliConfig.headless) {
-                    MessageBoxA(NULL, "When prompted to uninstall Vanguard, press YES", "Uninstall Vanguard", MB_ICONINFORMATION | MB_TOPMOST);
+                // v1.2.6: run the complete registered UninstallString (keeps
+                // --quiet) instead of a bare installer.exe - a GUI installer
+                // looked like a hang and was never verified afterwards
+                std::string command = trimCopy(uninstallString);
+                if (command.empty()) command = "\"" + vgPath + "\"";
+                const std::string commandLower = toLowerCopy(command);
+                if (commandLower.find("msiexec") != std::string::npos) {
+                    if (commandLower.find("/qn") == std::string::npos) {
+                        command += " /qn /norestart";
+                    }
+                }
+                else if (commandLower.find("--quiet") == std::string::npos) {
+                    command += " --quiet";
                 }
 
-                const char* vgPath = std::filesystem::exists("C:\\Program Files\\Riot Vanguard\\installer.exe")
-                    ? "C:\\Program Files\\Riot Vanguard\\installer.exe"
-                    : "C:\\Program Files (x86)\\Riot Vanguard\\installer.exe";
-                // v1.2.2 bugfix: _P_WAIT blocked headless runs forever on the
-                // interactive uninstall dialog - detach in headless mode
-                if (Helper::cliConfig.headless) {
-                    _spawnl(_P_DETACH, vgPath, "installer.exe", NULL);
+                int rc = Helper::runSystemCommandExitCode(command.c_str());
+                Sleep(1500);
+                bool stillInstalled = false;
+                HKEY vgkKey = NULL;
+                if (RegOpenKeyExA(HKEY_LOCAL_MACHINE,
+                    "SYSTEM\\CurrentControlSet\\Services\\vgk", 0,
+                    KEY_READ | KEY_WOW64_64KEY, &vgkKey) == ERROR_SUCCESS) {
+                    stillInstalled = true;
+                    RegCloseKey(vgkKey);
+                }
+                if (std::filesystem::exists("C:\\Program Files\\Riot Vanguard\\vgk.sys")) {
+                    stillInstalled = true;
+                }
+
+                if (rc == 0 || rc == 3010 || !stillInstalled) {
+                    Helper::logAppliedChange("info:Riot Vanguard was uninstalled - reinstall it manually if it is still needed");
+                    Helper::printSuccess("- Riot Vanguard uninstalled", true);
+                    Helper::recordResult("Riot Vanguard", "OK", "Uninstalled (changed)");
+                    Helper::restartRequired = true;
+                }
+                else if (rc == 1602) {
+                    Helper::printConcern("- Riot Vanguard uninstall was cancelled by the user");
+                    Helper::recordResult("Riot Vanguard", "WARN", "Uninstall cancelled");
                 }
                 else {
-                    _spawnl(_P_WAIT, vgPath, "installer.exe", NULL);
+                    Helper::printError("- Riot Vanguard uninstall returned exit code " + std::to_string(rc));
+                    Helper::recordResult("Riot Vanguard", "WARN",
+                        "Uninstall exited " + std::to_string(rc));
                 }
-                Helper::logAppliedChange("info:Riot Vanguard uninstall was started - reinstall it manually if it is still needed");
-                Helper::printError("- Riot Vanguard needs to be uninstalled");
-                Helper::recordResult("Riot Vanguard", "FAIL", "Installed - prompted uninstall");
                 return;
             }
-            Helper::printError("- Failed to uninstall Riot Vanguard, manually uninstall (Error 8)");
-            Helper::recordResult("Riot Vanguard", "FAIL", "Installed - manual uninstall needed");
+            Helper::printConcern("- Riot Vanguard is installed but no uninstaller was found - "
+                "remove it via Settings > Apps or sc delete vgc/vgk");
+            Helper::recordResult("Riot Vanguard", "WARN",
+                "Installed - no uninstaller found (manual: sc delete vgc/vgk)");
             return;
         }
         RegCloseKey(hSubkey);
@@ -2630,6 +2822,34 @@ void Checks::syncWindowsTime()
 {
     SetConsoleTitleA("Checking Windows Time Sync");
 
+    // v1.2.6: resync only after the service is actually RUNNING; a failed
+    // resync retries once with /rediscover. Changing the NTP peer is a real
+    // configuration change, so it needs approval + backup + undo marker.
+    auto waitForW32Time = []() -> bool {
+        for (int i = 0; i < 25; i++) {
+            if (Helper::getServiceStatus("W32Time") == STATUS_SERVICE_RUNNING) return true;
+            Sleep(200);
+        }
+        return false;
+    };
+    auto resyncWindowsTime = [&]() -> int {
+        Helper::runSystemCommand("sc start W32Time");
+        waitForW32Time();
+        int rc = Helper::runSystemCommandExitCode("w32tm /resync");
+        if (rc == 0) return 0;
+        Sleep(2000);
+        rc = Helper::runSystemCommandExitCode("w32tm /resync /rediscover");
+        if (rc == 0) return 0;
+        if (Helper::requestChange("Configure Windows Time to use time.windows.com and resync")) {
+            Helper::backupRegistryKey(HKEY_LOCAL_MACHINE,
+                "SYSTEM\\CurrentControlSet\\Services\\W32Time\\Parameters");
+            Helper::runSystemCommand("w32tm /config /manualpeerlist:\"time.windows.com,0x9\" /syncfromflags:manual /update");
+            Helper::logAppliedChange("reg:SYSTEM\\CurrentControlSet\\Services\\W32Time\\Parameters");
+            return Helper::runSystemCommandExitCode("w32tm /resync /rediscover");
+        }
+        return rc;
+    };
+
     // v1.2.2: the old code requested "Repair and start Windows Time service"
     // whenever the service was not RUNNING at that moment - on machines with the
     // default manual/trigger start that produced a pending change on EVERY run.
@@ -2680,7 +2900,7 @@ void Checks::syncWindowsTime()
         CloseServiceHandle(serviceHandle);
         CloseServiceHandle(scmHandle);
         Sleep(250);
-        int rc = Helper::runSystemCommandExitCode("w32tm /resync");
+        int rc = resyncWindowsTime();
         Helper::printSuccess(rc == 0 ? "- Windows Time enabled and synced" :
             "- Windows Time service enabled (resync will retry automatically)", true);
         Helper::recordResult("Time Sync", rc == 0 ? "OK" : "WARN",
@@ -2703,7 +2923,7 @@ void Checks::syncWindowsTime()
         }
     }
 
-    int rc = Helper::runSystemCommandExitCode("w32tm /resync");
+    int rc = resyncWindowsTime();
     if (rc == 0) {
         Helper::printSuccess("- Windows Time is synced", false);
         Helper::recordResult("Time Sync", "OK", "Synced");
@@ -3269,7 +3489,49 @@ void Checks::checkTPMStatus()
         return;
     }
 
-    // No registry state: ask the TPM WMI provider (same source as tpm.msc / Get-Tpm)
+    // v1.2.6: ask Get-Tpm first (admin, fast, reliable) - the old WMI query
+    // failed on some machines and produced "State unknown (query failed)"
+    std::string getTpmCommand =
+        "powershell -NoProfile -NonInteractive -Command \""
+        "try { $t = Get-Tpm -ErrorAction Stop; "
+        "$t.TpmPresent.ToString() + '|' + $t.TpmEnabled.ToString() + '|' + "
+        "$t.TpmActivated.ToString() + '|' + $t.TpmReady.ToString() } "
+        "catch { 'TPMERR' }\" 2>nul";
+    std::string getTpmOut = trimCopy(Helper::runSystemCommandWithOutput(getTpmCommand.c_str(), 20000));
+    if (getTpmOut == "TIMEOUT") getTpmOut.clear();
+    {
+        std::vector<std::string> parts;
+        std::stringstream stream(getTpmOut);
+        std::string part;
+        while (std::getline(stream, part, '|')) parts.push_back(toLowerCopy(trimCopy(part)));
+        if (parts.size() == 4) {
+            const bool tpmPresent = parts[0] == "true";
+            const bool tpmEnabled = parts[1] == "true";
+            const bool tpmActivated = parts[2] == "true";
+            const bool tpmReady = parts[3] == "true";
+            if (!tpmPresent) {
+                Helper::printSuccess("- TPM is disabled / not usable (Get-Tpm: not present)", false);
+                Helper::recordResult("TPM", "OK", "Disabled/not usable (Get-Tpm)");
+            }
+            else if (tpmEnabled || tpmActivated || tpmReady) {
+                if (tpmEnabled && tpmActivated) {
+                    Helper::printError("- TPM is enabled, disable it in BIOS " + biosHint("tpm"));
+                    offerTpmSoftwareDisable("");
+                }
+                else {
+                    Helper::printConcern("- TPM is present but not fully available (Get-Tpm) " + biosHint("tpm"));
+                    Helper::recordResult("TPM", "WARN", "Present but not fully available (Get-Tpm)");
+                }
+            }
+            else {
+                Helper::printSuccess("- TPM is disabled / not usable (Get-Tpm)", false);
+                Helper::recordResult("TPM", "OK", "Disabled/not usable (Get-Tpm)");
+            }
+            return;
+        }
+    }
+
+    // Get-Tpm unavailable: ask the TPM WMI provider (same source as tpm.msc)
     // v1.2.2: the query emits explicit sentinels so three cases can be told
     // apart: real data ("spec|enabled|activated"), NOTPM (Windows reports no
     // TPM instance - the normal answer on machines without a TPM / with it
