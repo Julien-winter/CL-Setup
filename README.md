@@ -40,7 +40,6 @@ The purpose of this program is to help the user setup the CL Client by doing all
 - **Riot Vanguard**: the complete registered `UninstallString` (including `--quiet`) is executed and the result verified; no more stuck GUI or false "manual uninstall needed" (manual removal is a WARN now)
 - **Time Sync**: waits until the service is RUNNING, retries with `/rediscover`, and only changes the NTP peer after approval with a registry backup + undo marker
 - **Security Mitigations**: `Locked` markers are written after the BCD change, bcdedit uses `{current}` and captures the error text (blocked = WARN instead of FAIL), DISM pending states are handled, and an unreadable feature state is reported as `unverified`
-- **Network adapters**: Bluetooth PAN, RAS WAN miniports and Wi-Fi Direct children are no longer classified as removable virtual adapters; adapters that are UP are never proposed for removal
 
 ### v1.2.4
 

@@ -89,10 +89,7 @@ namespace {
         if (instanceId.empty()) return false;
         static const char* hardwarePrefixes[] = {
             "pci\\", "usb\\", "pcmcia\\", "1394\\", "scsi\\", "sas\\", "nvme\\",
-            "ide\\", "fibre\\", "mmc\\", "ufs\\", "gpe\\", "acpi\\",
-            // v1.2.6: Bluetooth PAN and RAS WAN miniports are children of real
-            // hardware (USB radio / RAS enumerator) and cannot be removed
-            "bth\\", "swd\\msrras", "root\\kdnic"
+            "ide\\", "fibre\\", "mmc\\", "ufs\\", "gpe\\", "acpi\\"
         };
         std::string lower = toLowerCopy(instanceId);
         for (const char* prefix : hardwarePrefixes) {
@@ -114,16 +111,13 @@ namespace {
 
         // (a) name markers win over the bus check - VMware/VBox sit on PCI\ but are virtual
         static const char* virtualMarkers[] = {
-            "vethernet", "hyper-v", "vmware", "virtualbox", "vbox", "wan miniport",
+            "vethernet", "hyper-v", "vmware", "virtualbox", "vbox", "bluetooth", "wan miniport",
             "km-test", "microsoft wi-fi direct", "microsoft loopback", "isatap", "teredo",
             "6to4", "vpn", "tap", "tun", "wireguard", "nordlynx", "proton", "windscribe", "mullvad",
             "expressvpn", "openvpn", "softether", "anyconnect", "hamachi", "zerotier", "npcap",
             "wsl", "docker", "network bridge", "layered", "pan ", "virtual",
             // v1.2.2: leftovers that stayed behind in v1.2.1
-            "tailscale", "wintun"
-            // v1.2.6: "lan-verbindung*" and "bluetooth" were removed - on a
-            // German Windows every spare adapter is called LAN-Verbindung*, and
-            // the Bluetooth PAN is hardware-backed; removing them always failed
+            "lan-verbindung*", "tailscale", "wintun"
         };
         for (const char* marker : virtualMarkers) {
             if (name.find(marker) != std::string::npos) {
@@ -141,10 +135,6 @@ namespace {
         // (b) bus classification via the PnP device instance
         if (instanceId.empty()) {
             return false; // unknown device -> conservative, keep it
-        }
-        // Wi-Fi Direct / hosted-network children of a physical Wi-Fi card
-        if (toLowerCopy(instanceId).find("vwifimp") != std::string::npos) {
-            return false;
         }
         if (isHardwareBusInstance(instanceId)) {
             return false;
@@ -1376,10 +1366,10 @@ void Checks::checkNetworkAdapters()
             }
         }
 
+        bool hasAddress = adapter->FirstUnicastAddress != NULL;
+        bool hasGateway = adapter->FirstGatewayAddress != NULL;
         bool isLoopback = adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK;
-        // v1.2.6: an adapter that is UP is in use - never propose it for removal
-        // just because it has no address yet (DHCP still running, APIPA, ...)
-        bool isUsed = adapter->OperStatus == IfOperStatusUp && !isLoopback;
+        bool isUsed = adapter->OperStatus == IfOperStatusUp && !isLoopback && (hasAddress || hasGateway);
         std::string reason;
         bool virtualCandidate = !isLoopback && isVirtualAdapter(name, adapter, instanceId, &reason);
         // v1.2.2: only propose removal when we actually have a device instance -
