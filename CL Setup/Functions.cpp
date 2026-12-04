@@ -5311,8 +5311,11 @@ void Helper::setupConsole()
     std::thread([console, windowMarker]() {
         HWND target = console;
         for (;;) {
-            if (target == NULL || !IsWindow(target)) {
-                target = findConsoleHostWindow(windowMarker);
+            if (target == NULL || !IsWindow(target) || !IsWindowVisible(target)) {
+                HWND found = findConsoleHostWindow(windowMarker);
+                if (found != NULL && IsWindowVisible(found)) {
+                    target = found;
+                }
             }
             if (target != NULL && !IsZoomed(target)) {
                 ShowWindow(target, SW_MAXIMIZE);
